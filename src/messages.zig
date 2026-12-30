@@ -3,16 +3,13 @@
 const std = @import("std");
 const assert = @import("assert.zig");
 const ts = @import("ts.zig");
-const captures = @import("captures.zig");
 const rules = @import("rules.zig");
-const memory = @import("memory.zig");
 const check = @import("check.zig");
 const File = check.File;
 const Context = check.Context;
-const contains = check.contains;
-const header = check.header;
 const rewrite = @import("rewrite.zig");
-const hazards = @import("hazards.zig");
+/// The most markers one language's table lists.
+const max_needles = 16;
 
 /// The mechanical checks of an error message written as a plain string: empty, a bare code,
 /// stock words, and for an assertion, whether it only restates its condition or hides its values.
@@ -47,7 +44,7 @@ pub fn checkMessage(self: *File, node: ts.Node, condition: ?ts.Node) !void {
 pub fn checkAgainstCondition(self: *File, node: ts.Node, condition: ts.Node, words: *const MessageWords) !void {
     if (words.len == 0) assert.panic("{s}: comparing the empty message {f} with its condition; checkMessage handles empty messages", .{ self.work.facts.path, node.where() });
     const has_values = words.has_values;
-    const tested = condition.text(self.source);
+    const tested = testedText(self, condition, node);
     var condition_words: MessageWords = .{};
     condition_words.split(tested);
     if (words.restates(&condition_words)) {
@@ -63,6 +60,20 @@ pub fn checkAgainstCondition(self: *File, node: ts.Node, condition: ts.Node, wor
     const listed = self.work.text.buffer[start..self.work.text.used];
     _ = try self.report(node, "vague-error", try self.say("This message shows none of the values its condition reads ({s}), so a failure can't be diagnosed from the message alone.", .{listed}));
     if (listed.len < values.len) assert.panic("{s}: listing {d} values wrote only {d} bytes; checkAgainstCondition() must write each value's name", .{ self.work.facts.path, values.len, listed.len });
+}
+
+/// The text `condition` tests. Where the query captures the message inside the condition, as
+/// Rust's `assert!(n > 0, "...")` does by capturing the macro's whole token tree, only the text
+/// before the message, without the separators around it.
+fn testedText(self: *File, condition: ts.Node, message: ts.Node) []const u8 {
+    const from = ts.ts_node_start_byte(condition);
+    const to = ts.ts_node_end_byte(condition);
+    if (to > self.source.len or from > to) assert.panic("{s}: the condition {f} spans bytes {d}..{d} of a {d}-byte file; pass a node from this file's tree", .{ self.work.facts.path, condition.where(), from, to, self.source.len });
+    const at = ts.ts_node_start_byte(message);
+    if (at <= from or ts.ts_node_end_byte(message) > to) return condition.text(self.source);
+    const tested = std.mem.trim(u8, self.source[from..at], " \t\r\n,(");
+    if (tested.len > at - from) assert.panic("{s}: trimming the {d} bytes before the message at {f} gave {d}; trimming only shortens", .{ self.work.facts.path, at - from, message.where(), tested.len });
+    return tested;
 }
 
 /// The words of a message or condition, lowercased on comparison, with placeholders such as
@@ -140,6 +151,8 @@ pub const MessageWords = struct {
     }
 };
 
+/// Whether `word`, or `word` without a plural `s` when it is longer than three letters, is in
+/// `vocabulary`, ignoring case.
 pub fn inVocabulary(vocabulary: []const []const u8, word: []const u8) bool {
     if (word.len == 0) assert.panic("looked up an empty word among {d}; skip empty words before calling inVocabulary()", .{vocabulary.len});
     const singular = if (word.len > 3 and (word[word.len - 1] == 's' or word[word.len - 1] == 'S')) word[0 .. word.len - 1] else word;
@@ -150,7 +163,8 @@ pub fn inVocabulary(vocabulary: []const []const u8, word: []const u8) bool {
     return found;
 }
 
-/// The text inside a string literal: prefixes such as `f` or `r#` and the quotes removed.
+/// The text inside a string literal: prefixes such as `f` or `r#` and the quotes removed, then
+/// any spaces, tabs, newlines and full stops at either end.
 pub fn stringContent(literal: []const u8) []const u8 {
     if (literal.len == 0) assert.panic("asked for the content of an empty string literal; the capture matched no text", .{});
     const unprefixed = std.mem.trimStart(u8, literal, "rbufRBUF@#");
@@ -160,8 +174,11 @@ pub fn stringContent(literal: []const u8) []const u8 {
 }
 
 /// A message that is one token shaped like an identifier or a code: `E1234`, `ERR_TIMEOUT`, `OutOfMemory`.
+/// `content` comes from stringContent(), so a closing full stop is already gone and any `.` left is
+/// inside the token, as in `config.toml`.
 pub fn looksLikeCode(content: []const u8) bool {
     if (content.len == 0) assert.panic("asked whether an empty message is a code; check for an empty message first", .{});
+    if (content[content.len - 1] == '.') assert.panic("asked whether '{s}' is a code with its closing full stop; pass stringContent()'s result, which trims it", .{content});
     if (std.mem.indexOfAny(u8, content, " \t\n") != null) return false;
     var upper: usize = 0;
     var letters: usize = 0;
@@ -189,6 +206,18 @@ pub fn anyIn(text: []const u8, needles: []const []const u8) bool {
         if (n.len == 0) assert.panic("a format marker in languages/tables.zon is empty; remove it", .{});
         if (std.mem.indexOf(u8, text, n) != null) return true;
     }
-    if (needles.len > 16) assert.panic("{d} format markers is more than a language has; check languages/tables.zon", .{needles.len});
+    if (needles.len > max_needles) assert.panic("{d} format markers is more than a language has; check languages/tables.zon", .{needles.len});
     return false;
+}
+
+/// Check whether an assertion has a useful failure message.
+pub fn checkAssertion(self: *File, ctx: Context) !void {
+    if (ctx.family != .assertion) assert.panic("message check received a {t}, expected an assertion; call checkAssertion() only for assertion nodes", .{ctx.family});
+    if (ts.ts_node_end_byte(ctx.node) > self.source.len) assert.panic("assertion ends at {d}, beyond {d} source bytes; pass a node from the tree parsed from this file", .{ ts.ts_node_end_byte(ctx.node), self.source.len });
+    if (ctx.message == null) {
+        if (try self.report(ctx.node, "assertion-message", try self.say("This assertion has no message, so when it fails nobody will know which invariant broke, why it must hold, or with what values.", .{}))) {
+            if (ctx.condition) |condition| try rewrite.explainAssertion(self, ctx.node, condition);
+        }
+    }
+    if (ctx.message) |message| try checkMessage(self, message, ctx.condition);
 }

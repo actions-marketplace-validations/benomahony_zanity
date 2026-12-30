@@ -1,0 +1,18 @@
+rules: serial-test-runner,serial-test-command-chain
+exit: 0
+jest.config.cjs:2:5: warning [serial-test-runner]
+playwright.config.ts:2:5: warning [serial-test-runner]
+vitest.config.mts:2:5: warning [serial-test-runner]
+package.json:5:5: warning [serial-test-runner]
+package.json:6:5: information [serial-test-command-chain]
+package.json:7:5: information [serial-test-command-chain]
+pytest.ini:2:1: warning [serial-test-runner]
+run.sh:1:1: warning [serial-test-runner]
+run.sh:2:1: warning [serial-test-runner]
+run.sh:3:1: warning [serial-test-runner]
+run.sh:4:1: warning [serial-test-runner]
+run.sh:5:1: warning [serial-test-runner]
+run.sh:6:1: warning [serial-test-runner]
+run.sh:7:1: warning [serial-test-runner]
+run.sh:8:1: warning [serial-test-runner]
+run.sh:9:1: information [serial-test-command-chain]

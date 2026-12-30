@@ -67,6 +67,14 @@
   arguments: (arguments
     (_) @call.argument))
 
+; A function passed to a call, which runs it: a request handler when the call registers a route.
+(call_expression
+  arguments: (arguments
+    [
+      (arrow_function)
+      (function_expression)
+    ] @call.handler))
+
 (while_statement
   condition: (parenthesized_expression
     (_) @loop.condition))
@@ -139,6 +147,27 @@
     .
     "}"
     .)) @catch.swallowed
+
+; A function named as an error handler whose body is empty drops every error passed to it.
+([
+  (function_declaration
+    name: (identifier) @_handler
+    body: (statement_block
+    .
+    "{"
+    .
+    "}"
+    .))
+  (method_definition
+    name: (property_identifier) @_handler
+    body: (statement_block
+    .
+    "{"
+    .
+    "}"
+    .))
+] @catch.swallowed
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
 
 ((call_expression
   function: (identifier) @_test
@@ -491,6 +520,35 @@
   (#eq? @_process "process")
   (#eq? @_env "env"))
 
+; A function that takes arguments, given to a test double as its behaviour, and the branches in it:
+; a stand-in that picks its answer by what it was called with re-implements what it replaces.
+[
+  (arrow_function
+    parameter: (_))
+  (arrow_function
+    parameters: (formal_parameters
+      (_)))
+  (function_expression
+    parameters: (formal_parameters
+      (_)))
+] @double.behaviour
+
+[
+  (if_statement)
+  (switch_statement)
+  (ternary_expression)
+] @double.branch
+
+; A query built with the ORM's select builder, `db.select().from(table)`, which reads rows directly.
+((call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (member_expression
+        property: (property_identifier) @_select))
+    property: (property_identifier) @_from)) @storage.read
+  (#any-of? @_select "select" "selectDistinct")
+  (#eq? @_from "from"))
+
 ; A test or suite turned off: `it.skip`, `describe.skip`, `test.skip`, or the `x`-prefixed forms.
 ((call_expression
   function: (member_expression
@@ -559,6 +617,42 @@
 (return_statement
   (_) @expression.returned)
 
+; A call whose result something else ends, such as a span: the caller it is returned to, or the
+; object it is stored on.
+[
+  (return_statement
+    (call_expression) @call.handed_off)
+  (arrow_function
+    body: (call_expression) @call.handed_off)
+  (assignment_expression
+    left: (member_expression)
+    right: (call_expression) @call.handed_off)
+]
+
+; The name a call's result is bound to, such as the span a start returns, or the callback
+; parameter it is passed to, as in `tracer.startActiveSpan(name, (span) => ...)`.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (call_expression) @binding.value)
+
+(call_expression
+  arguments: (arguments
+    [
+      (arrow_function
+        parameter: (identifier) @binding.name)
+      (arrow_function
+        parameters: (formal_parameters . (required_parameter
+          pattern: (identifier) @binding.name)))
+      (function_expression
+        parameters: (formal_parameters . (required_parameter
+          pattern: (identifier) @binding.name)))
+    ])) @binding.value
+
+; A name stored on an object, which then owns what it holds.
+(assignment_expression
+  left: (member_expression)
+  right: (identifier) @binding.handed_off)
+
 ; Functions, classes and methods, which the upstream tags leave to JavaScript's.
 (function_declaration
   name: (identifier) @name) @definition.function
@@ -593,6 +687,13 @@
   declaration: (abstract_class_declaration
     body: (class_body
       (method_definition) @visibility.public)))
+
+; An ES module, which exports only what it says it does, rather than a script or CommonJS file.
+(program
+  [
+    (import_statement)
+    (export_statement)
+  ] @module.syntax)
 
 ; Names the code refers to, for dead-symbol: every name other than where it is defined.
 [
@@ -664,3 +765,295 @@
 (if_statement
   condition: (parenthesized_expression
     (assignment_expression) @finding.assignment-in-condition))
+
+; A yes/no check of one comparison or `includes`, which fails with "expected true, received false"
+; and hides both sides.
+((call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (identifier) @_expect
+      arguments: (arguments
+        .
+        [
+          (binary_expression
+            left: (_) @opaque.left
+            operator: _ @opaque.key
+            right: (_) @opaque.right)
+          (call_expression
+            function: (member_expression
+              object: (_) @opaque.left
+              property: (property_identifier) @opaque.key)
+            arguments: (arguments
+              .
+              (_) @opaque.right
+              .))
+        ]
+        .))
+    property: (property_identifier) @_matcher)
+  arguments: (arguments
+    .
+    (true)
+    .)) @finding.opaque-check
+  (#eq? @_expect "expect")
+  (#eq? @_matcher "toBe"))
+
+((call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (identifier) @_expect
+      arguments: (arguments
+        .
+        [
+          (binary_expression
+            left: (_) @opaque.left
+            operator: _ @opaque.key
+            right: (_) @opaque.right)
+          (call_expression
+            function: (member_expression
+              object: (_) @opaque.left
+              property: (property_identifier) @opaque.key)
+            arguments: (arguments
+              .
+              (_) @opaque.right
+              .))
+        ]
+        .))
+    property: (property_identifier) @_matcher)) @finding.opaque-check
+  (#eq? @_expect "expect")
+  (#eq? @_matcher "toBeTruthy"))
+
+((call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (identifier) @_expect
+      arguments: (arguments
+        .
+        [
+          (binary_expression
+            left: (_) @opaque.left
+            operator: _ @opaque.key
+            right: (_) @opaque.right)
+          (call_expression
+            function: (member_expression
+              object: (_) @opaque.left
+              property: (property_identifier) @opaque.key)
+            arguments: (arguments
+              .
+              (_) @opaque.right
+              .))
+        ]
+        .))
+    property: (property_identifier) @_matcher)
+  arguments: (arguments
+    .
+    (false)
+    .)) @finding.opaque-check @opaque.negated
+  (#eq? @_expect "expect")
+  (#eq? @_matcher "toBe"))
+
+((call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (identifier) @_expect
+      arguments: (arguments
+        .
+        [
+          (binary_expression
+            left: (_) @opaque.left
+            operator: _ @opaque.key
+            right: (_) @opaque.right)
+          (call_expression
+            function: (member_expression
+              object: (_) @opaque.left
+              property: (property_identifier) @opaque.key)
+            arguments: (arguments
+              .
+              (_) @opaque.right
+              .))
+        ]
+        .))
+    property: (property_identifier) @_matcher)) @finding.opaque-check @opaque.negated
+  (#eq? @_expect "expect")
+  (#eq? @_matcher "toBeFalsy"))
+
+; CWE-1056: a parameter that takes any number of arguments.
+(formal_parameters
+  [
+    (required_parameter
+      pattern: (rest_pattern))
+    (optional_parameter
+      pattern: (rest_pattern))
+  ] @finding.variadic-parameter)
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+
+((call_expression
+  function: (member_expression object: (identifier) @_assert property: (property_identifier) @_check)
+  arguments: (arguments . (_) @test.value (_) @test.value)) @test.constant
+  (#eq? @_assert "assert")
+  (#any-of? @_check "equal" "notEqual" "strictEqual" "notStrictEqual" "deepEqual" "deepStrictEqual"))
+((call_expression
+  function: (member_expression
+    object: (call_expression function: (identifier) @_expect arguments: (arguments . (_) @test.value .))
+    property: (property_identifier) @_matcher)
+  arguments: (arguments . (_) @test.value .)) @test.constant
+  (#eq? @_expect "expect")
+  (#any-of? @_matcher "toBe" "toEqual" "toStrictEqual" "toBeGreaterThan" "toBeLessThan"))
+((call_expression
+  function: (member_expression
+    object: (call_expression function: (identifier) @_expect arguments: (arguments . (_) @test.value .))
+    property: (property_identifier) @_matcher)
+  arguments: (arguments) @_constant_empty) @test.constant
+  (#empty? @_constant_empty)
+  (#eq? @_expect "expect")
+  (#any-of? @_matcher "toBeTruthy" "toBeFalsy" "toBeNull" "toBeDefined" "toBeUndefined"))
+
+; Export modifiers belong to the declaration sent for inference.
+(export_statement) @unit.prefix
+
+; A module's imports, for cyclic-import, each marked @import.statement: the file it names by a
+; relative path, the names `import { ... }`, a default import or `export { ... } from` take from it,
+; written as they are, such as `default as total`, `*` for `export * from` and `* as ns` for
+; `export * as ns from`, and the name `import * as`, `import x = require()` or a top-level
+; `require` binds the whole module to. `import type` and `export type` are erased before the code
+; runs, so they make no cycle; a `type` inside the braces still counts, since the import itself can
+; stay. A bare name such as "react" is a package, not a checked file; `import()` inside a function
+; runs after every module has loaded; and `import "./setup"` runs a file for its side effects
+; without taking a name a finding could tell you to move.
+((import_statement
+    (import_clause
+      (named_imports
+        (import_specifier) @import.name))
+    source: (string
+      (string_fragment) @import.module)
+    (#any-prefix? @import.module "./" "../")) @import.statement
+  (#not-any-prefix? @import.statement "import type " "import type{"))
+
+((import_statement
+    (import_clause
+      (identifier) @import.name)
+    source: (string
+      (string_fragment) @import.module)
+    (#any-prefix? @import.module "./" "../")) @import.statement
+  (#not-any-prefix? @import.statement "import type " "import type{"))
+
+((import_statement
+    (import_clause
+      (namespace_import
+        (identifier) @import.binding))
+    source: (string
+      (string_fragment) @import.module)
+    (#any-prefix? @import.module "./" "../")) @import.statement
+  (#not-any-prefix? @import.statement "import type " "import type{"))
+
+(import_statement
+  (import_require_clause
+    (identifier) @import.binding
+    source: (string
+      (string_fragment) @import.module))
+  (#any-prefix? @import.module "./" "../")) @import.statement
+
+((export_statement
+    (export_clause
+      (export_specifier) @import.name)
+    source: (string
+      (string_fragment) @import.module)
+    (#any-prefix? @import.module "./" "../")) @import.statement
+  (#not-any-prefix? @import.statement "export type " "export type{"))
+
+(export_statement
+  "*" @import.name
+  source: (string
+    (string_fragment) @import.module)
+  (#any-prefix? @import.module "./" "../")) @import.statement
+
+(export_statement
+  (namespace_export) @import.name
+  source: (string
+    (string_fragment) @import.module)
+  (#any-prefix? @import.module "./" "../")) @import.statement
+
+(program
+  ([
+    (lexical_declaration
+      (variable_declarator
+        name: (identifier) @import.binding
+        value: (call_expression
+          function: (identifier) @_require
+          arguments: (arguments
+            .
+            (string
+              (string_fragment) @import.module)
+            .))))
+    (variable_declaration
+      (variable_declarator
+        name: (identifier) @import.binding
+        value: (call_expression
+          function: (identifier) @_require
+          arguments: (arguments
+            .
+            (string
+              (string_fragment) @import.module)
+            .))))
+  ] @import.statement
+    (#eq? @_require "require")
+    (#any-prefix? @import.module "./" "../")))
+
+(program
+  ([
+    (lexical_declaration
+      (variable_declarator
+        name: (object_pattern
+          (shorthand_property_identifier_pattern) @import.name)
+        value: (call_expression
+          function: (identifier) @_require
+          arguments: (arguments
+            .
+            (string
+              (string_fragment) @import.module)
+            .))))
+    (variable_declaration
+      (variable_declarator
+        name: (object_pattern
+          (shorthand_property_identifier_pattern) @import.name)
+        value: (call_expression
+          function: (identifier) @_require
+          arguments: (arguments
+            .
+            (string
+              (string_fragment) @import.module)
+            .))))
+  ] @import.statement
+    (#eq? @_require "require")
+    (#any-prefix? @import.module "./" "../")))
+
+; A member read through a name, `orders.place`, so each import counts the names it supplies.
+(member_expression
+  object: (identifier) @import.via
+  property: (property_identifier) @import.used)
+
+((call_expression
+  function: (_) @_serial) @finding.serial-test-suite
+  (#any-of? @_serial "test.serial" "it.serial" "describe.serial" "test.describe.serial" "test.sequential" "it.sequential" "describe.sequential" "suite.sequential"))
+
+((call_expression
+  function: (_) @_configure
+  arguments: (arguments
+    (object
+      (pair
+        key: (property_identifier) @_mode
+        value: (string (string_fragment) @_serial))))) @finding.serial-test-suite
+  (#eq? @_configure "test.describe.configure")
+  (#eq? @_mode "mode")
+  (#eq? @_serial "serial"))
+
+[
+  (function_declaration "async")
+  (function_expression "async")
+  (arrow_function "async")
+  (method_definition "async")
+] @async.function
+
+((call_expression
+  function: (_) @_blocking) @finding.blocking-async-test
+  (#any-of? @_blocking "execSync" "execFileSync" "spawnSync" "child_process.execSync" "child_process.execFileSync" "child_process.spawnSync" "childProcess.execSync" "childProcess.execFileSync" "childProcess.spawnSync" "Atomics.wait"))

@@ -1,0 +1,21 @@
+name: Rule evidence
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  public-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require reviewed public evidence and a golden for new rules
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -m evidence.check_added_rules --base "$BASE"

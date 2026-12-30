@@ -1,39 +1,23 @@
+//! Running a language's tree-sitter queries: what each capture name means, the predicates zanity
+//! evaluates itself, and an index from syntax node to the captures that marked it, which the
+//! checks read instead of matching node kinds.
 const std = @import("std");
+const profile = @import("rule_profile.zig");
 const assert = @import("assert.zig");
-const strings = @import("strings.zig");
+const query_predicates = @import("query_predicates.zig");
 const Allocator = std.mem.Allocator;
 const ts = @import("ts.zig");
 const memory = @import("memory.zig");
+const Words = @import("words.zig").Words;
+const Predicate = query_predicates.Predicate;
+const Affix = query_predicates.Affix;
 
-pub const Id = u16;
+pub const Id = query_predicates.Id;
 
 pub const Name = struct {
     full: []const u8,
     family: []const u8,
     part: []const u8,
-};
-
-pub const Predicate = union(enum) {
-    eq_capture: struct { a: u32, b: u32, positive: bool, any: bool },
-    eq_string: struct { capture: u32, value: []const u8, positive: bool, any: bool },
-    any_of: struct { capture: u32, values: []const []const u8, positive: bool },
-    ancestor: struct { capture: u32, kinds: []const []const u8, positive: bool },
-    /// `#kind-eq? @x kind...`: `@x` is one of these node kinds. A wildcard child with this costs
-    /// the query engine far less than an alternation of kinds, which it tracks one state per kind.
-    kind: struct { capture: u32, kinds: []const []const u8, positive: bool },
-    /// zanity's own `#empty? @x`: `@x` has no named children, not even a comment.
-    empty: struct { capture: u32, positive: bool },
-
-    /// The capture the predicate tests, the first of the two that #eq? compares.
-    pub fn subject(self: Predicate) u32 {
-        const capture = switch (self) {
-            .eq_capture => |q| q.a,
-            inline else => |q| q.capture,
-        };
-        if (self == .eq_capture and capture != self.eq_capture.a) assert.panic("#eq? compares capture {d} with {d} but its subject came out as {d}; subject() must return the first", .{ self.eq_capture.a, self.eq_capture.b, capture });
-        if (capture > std.math.maxInt(Id)) assert.panic("the predicate tests capture {d}, more than a capture Id can number; it was read from a query that overflowed captures.Id", .{capture});
-        return capture;
-    }
 };
 
 /// Splits `literal.true` into the family `literal` and the part `true`; a name with no dot is all family.
@@ -70,7 +54,7 @@ pub const Compiled = struct {
         }
         const patterns = ts.ts_query_pattern_count(query);
         const predicates = try arena.alloc([]const Predicate, patterns);
-        for (predicates, 0..) |*p, i| p.* = try initPredicates(arena, query, @intCast(i));
+        for (predicates, 0..) |*p, i| p.* = try query_predicates.initPatternPredicates(arena, query, @intCast(i));
         if (predicates.len != patterns) assert.panic("compiled predicates for {d} of {d} query patterns; initCompiled() must compile one predicate list per pattern", .{ predicates.len, patterns });
         return .{ .query = query, .names = names, .predicates = predicates };
     }
@@ -89,7 +73,19 @@ pub const Compiled = struct {
     }
 };
 
+/// The kinds of construct a query captures as `@<family>.outer`, which the walk opens and closes.
+pub const Family = enum { statement, function, class, call, loop, assertion, assignment, @"test", definition, control };
+
 pub const Triple = struct { key: ts.Node.Key, node: ts.Node, id: Id };
+
+/// How byte `start` orders against where capture `t` starts, for std.sort.lowerBound to find the
+/// first of an Index's triples at or after a byte.
+pub fn startsBefore(start: u32, t: Triple) std.math.Order {
+    if (t.key.id == 0) assert.panic("a recorded capture at byte {d} has no node id; index() must skip null nodes when it records captures", .{t.key.start});
+    const order = std.math.order(start, t.key.start);
+    if ((order == .lt) != (start < t.key.start)) assert.panic("ordered byte {d} {t} the capture at byte {d}; compare `start` with the capture's start byte, in that order", .{ start, order, t.key.start });
+    return order;
+}
 
 pub const CaptureScratch = struct {
     triples: memory.Bounded(Triple),
@@ -143,12 +139,59 @@ pub const Index = struct {
         for (found) |t| if (t.id == c) return true;
         return false;
     }
+
+    /// The captures of the nodes that start inside `outer`, `outer`'s own among them, in the
+    /// order the nodes start.
+    pub fn capturesWithin(self: *const Index, outer: ts.Node) []const Triple {
+        const end = ts.ts_node_end_byte(outer);
+        const first = std.sort.lowerBound(Triple, self.triples, ts.ts_node_start_byte(outer), compareStart);
+        var last = first;
+        while (last < self.triples.len and self.triples[last].key.start < end) last += 1;
+        if (last < first or last > self.triples.len) assert.panic("the captures inside the node at byte {d} run from {d} to {d} of {d}; capturesWithin() must slice within the recorded triples", .{ ts.ts_node_start_byte(outer), first, last, self.triples.len });
+        if (first < last and self.triples[first].key.start < ts.ts_node_start_byte(outer)) assert.panic("the captures inside the node at byte {d} start at byte {d}, before it; capturesWithin() must lower-bound by where the node starts", .{ ts.ts_node_start_byte(outer), self.triples[first].key.start });
+        return self.triples[first..last];
+    }
+
+    pub fn enclosedFrom(self: *const Index, from: u32, node: ts.Node, capture: ?Id) bool {
+        const at = ts.ts_node_start_byte(node);
+        if (at < from) assert.panic("looking for what encloses the node at byte {d} from byte {d}, after it; start from the statement or loop that holds it", .{ at, from });
+        const first = std.sort.lowerBound(Triple, self.triples, from, startsBefore);
+        if (first > self.triples.len) assert.panic("the captures from byte {d} start at {d}, past the {d} recorded", .{ from, first, self.triples.len });
+        for (self.triples[first..]) |t| {
+            if (t.key.start > at) break;
+            if (t.id == capture and ts.ts_node_end_byte(t.node) >= ts.ts_node_end_byte(node)) return true;
+        }
+        return false;
+    }
+
+    /// The first node inside `outer`, or `outer` itself, that `capture` marks.
+    pub fn within(self: *const Index, outer: ts.Node, capture: ?Id) ?ts.Node {
+        const c = capture orelse return null;
+        const end = ts.ts_node_end_byte(outer);
+        const first = std.sort.lowerBound(Triple, self.triples, ts.ts_node_start_byte(outer), compareStart);
+        if (first > self.triples.len) assert.panic("the captures inside the node at byte {d} start at {d}, past the {d} recorded; lowerBound() must stay within the triples", .{ ts.ts_node_start_byte(outer), first, self.triples.len });
+        for (self.triples[first..]) |t| {
+            if (t.key.start >= end) return null;
+            if (t.id != c or ts.ts_node_end_byte(t.node) > end) continue;
+            if (t.key.start < ts.ts_node_start_byte(outer)) assert.panic("found capture {d} at byte {d}, before the node at byte {d} it should be inside; within() must start from the node's own captures", .{ c, t.key.start, ts.ts_node_start_byte(outer) });
+            return t.node;
+        }
+        return null;
+    }
 };
 
 fn keyEql(a: ts.Node.Key, b: ts.Node.Key) bool {
     if (a.id == 0 and a.start != 0) assert.panic("a node at byte {d} has no id; it came from a null node; check ts_node_is_null before taking a node's key", .{a.start});
     if (b.id == 0 and b.start != 0) assert.panic("a node at byte {d} has no id; it came from a null node; check ts_node_is_null before taking a node's key", .{b.start});
     return a.start == b.start and a.id == b.id;
+}
+
+/// Orders a byte offset against a capture by where its node starts alone, so a lower bound finds
+/// every node starting there, whatever order their ids put them in.
+fn compareStart(start: u32, t: Triple) std.math.Order {
+    if (t.key.id == 0) assert.panic("a recorded capture at byte {d} has no node id; index() must skip null nodes when it records captures", .{t.key.start});
+    if (ts.ts_node_start_byte(t.node) != t.key.start) assert.panic("a recorded capture's key says byte {d} but its node starts at {d}; index() must key each node by where it starts", .{ t.key.start, ts.ts_node_start_byte(t.node) });
+    return std.math.order(start, t.key.start);
 }
 
 fn compareKey(key: ts.Node.Key, t: Triple) std.math.Order {
@@ -170,6 +213,8 @@ pub fn index(scratch: *CaptureScratch, compiled: Compiled, root: ts.Node, source
     const query = compiled.query;
     if (compiled.predicates.len != ts.ts_query_pattern_count(query)) assert.panic("the query has {d} patterns but predicates were compiled for {d}; compile predicates from this query", .{ ts.ts_query_pattern_count(query), compiled.predicates.len });
     if (ts.ts_node_end_byte(root) > source.len) assert.panic("the tree ends at byte {d} but the source has {d}; it was parsed from different text", .{ ts.ts_node_end_byte(root), source.len });
+    const started = profile.mark(true);
+    defer profile.record(.captures, started, 0);
     scratch.triples.clear();
     const cursor = ts.ts_query_cursor_new() orelse return error.OutOfMemory;
     defer ts.ts_query_cursor_delete(cursor);
@@ -197,66 +242,21 @@ pub fn index(scratch: *CaptureScratch, compiled: Compiled, root: ts.Node, source
     return .{ .triples = scratch.triples.items() };
 }
 
-fn initPredicates(arena: Allocator, query: *const ts.Query, pattern: u32) ![]const Predicate {
-    if (pattern >= ts.ts_query_pattern_count(query)) assert.panic("asked for the predicates of pattern {d}, but the query has {d}; loop only over the ts_query_pattern_count patterns", .{ pattern, ts.ts_query_pattern_count(query) });
-    var count: u32 = 0;
-    const steps = ts.ts_query_predicates_for_pattern(query, pattern, &count);
-    if (count != 0 and steps[count - 1].type != .done) assert.panic("pattern {d}'s {d} predicate steps do not end with a terminator; tree-sitter's predicate list is malformed, so check that the grammar and vendor/tree-sitter/REVISION are versions that work together", .{ pattern, count });
-    var out: std.ArrayList(Predicate) = .empty;
-    var i: u32 = 0;
-    while (i < count) {
-        var len: u32 = 0;
-        while (steps[i + len].type != .done) len += 1;
-        const args = steps[i .. i + len];
-        i += len + 1;
-        if (try initPredicate(arena, query, args)) |predicate| try out.append(arena, predicate);
-    }
-    return out.items;
-}
-
-/// One predicate from its steps, `#name? @capture args...`; null for directives such as `#set!`.
-fn initPredicate(arena: Allocator, query: *const ts.Query, args: []const ts.PredicateStep) !?Predicate {
-    if (args.len > 64) assert.panic("a query predicate has {d} arguments; no predicate takes that many, so the step list is corrupt, so check that the grammar and vendor/tree-sitter/REVISION are versions that work together", .{args.len});
-    if (args.len == 0 or args[0].type != .string) return null;
-    const name = ts.stringValue(query, args[0].value_id);
-    if (strings.contains(&.{ "set!", "offset!", "strip!", "set-adjacent!", "select-adjacent!" }, name)) return null;
-    if (args.len < 2 or args[1].type != .capture) {
-        std.log.err("#{s} needs a @capture as its first argument", .{name});
-        return error.InvalidQuery;
-    }
-    const capture = args[1].value_id;
-    if (capture >= ts.ts_query_capture_count(query)) assert.panic("#{s} names capture {d}, but the query has {d}; a predicate must name a capture in its own pattern, so fix it in the language's .scm files", .{ name, capture, ts.ts_query_capture_count(query) });
-    if (strings.contains(&.{ "eq?", "not-eq?", "any-eq?", "any-not-eq?" }, name)) {
-        if (args.len != 3) return error.InvalidQuery;
-        const positive = strings.contains(&.{ "eq?", "any-eq?" }, name);
-        const any = std.mem.startsWith(u8, name, "any");
-        if (args[2].type == .capture) return .{ .eq_capture = .{ .a = capture, .b = args[2].value_id, .positive = positive, .any = any } };
-        return .{ .eq_string = .{ .capture = capture, .value = ts.stringValue(query, args[2].value_id), .positive = positive, .any = any } };
-    }
-    const negated = name[0] == 'n';
-    if (strings.contains(&.{ "any-of?", "not-any-of?", "has-ancestor?", "not-has-ancestor?", "kind-eq?", "not-kind-eq?" }, name)) {
-        if (args.len < 3) return error.InvalidQuery;
-        const values = try arena.alloc([]const u8, args.len - 2);
-        for (args[2..], values) |arg, *v| v.* = ts.stringValue(query, arg.value_id);
-        if (std.mem.endsWith(u8, name, "any-of?")) return .{ .any_of = .{ .capture = capture, .values = values, .positive = !negated } };
-        if (std.mem.endsWith(u8, name, "kind-eq?")) return .{ .kind = .{ .capture = capture, .kinds = values, .positive = !negated } };
-        return .{ .ancestor = .{ .capture = capture, .kinds = values, .positive = !negated } };
-    }
-    if (strings.contains(&.{ "empty?", "not-empty?" }, name)) return .{ .empty = .{ .capture = capture, .positive = !negated } };
-    std.log.err("zanity does not evaluate the query predicate #{s}; rewrite the pattern with #eq?, #any-of?, #kind-eq?, #has-ancestor? or #empty?, or capture the construct structurally", .{name});
-    return error.InvalidQuery;
-}
-
-fn hasAncestor(node: ts.Node, kinds: []const []const u8) bool {
-    if (kinds.len == 0) assert.panic("#has-ancestor? names no node kinds; list at least one after the capture", .{});
+pub fn hasAnyAncestorKind(node: ts.Node, expected_kinds: []const []const u8) bool {
+    // Match any listed kind among strict ancestors; the captured node itself is excluded.
+    if (expected_kinds.len == 0) assert.panic("#has-ancestor? names no node kinds; list at least one after the capture", .{});
+    // The captured node belongs to the live syntax tree, and kinds come from the compiled
+    // language query. Tree size bounds every valid ancestor chain, including single-line trees.
+    const tree = node.tree orelse assert.panic("walking ancestors of a node with no live tree; retain the parsed tree until predicate evaluation finishes", .{});
+    const node_count = ts.ts_node_descendant_count(ts.ts_tree_root_node(tree));
     var current = node.parent();
-    for (0..ts.ts_node_start_point(node).row + 4096) |_| {
+    for (0..node_count) |_| {
         const ancestor = current orelse return false;
         const kind = std.mem.span(ts.ts_node_type(ancestor));
-        for (kinds) |k| if (std.mem.eql(u8, k, kind)) return true;
+        for (expected_kinds) |k| if (std.mem.eql(u8, k, kind)) return true;
         current = ancestor.parent();
     }
-    if (current == null) assert.panic("the ancestor walk from {s} at byte {d} ran out of steps on a null node instead of returning; the walk must stop at the root, so check its loop condition", .{ ts.ts_node_type(node), ts.ts_node_start_byte(node) });
+    if (current != null) assert.panic("the ancestor walk from {s} at byte {d} exceeded its tree's {d} nodes; retain a valid acyclic tree for predicate evaluation", .{ ts.ts_node_type(node), ts.ts_node_start_byte(node), node_count });
     return false;
 }
 
@@ -276,7 +276,7 @@ fn capturesOf(match: ts.QueryMatch, id: u32, buf: []ts.Node) []ts.Node {
 fn satisfies(scratch: *CaptureScratch, predicates: []const Predicate, match: ts.QueryMatch, text: []const u8) error{LimitExceeded}!bool {
     if (predicates.len == 0) return true;
     if (match.capture_count > scratch.first.capacity()) {
-        memory.exceeded = scratch.first.what;
+        memory.setExceededLimit(scratch.first.what);
         return error.LimitExceeded;
     }
     const buffers: Buffers = .{ .a = scratch.first.buffer[0..match.capture_count], .b = scratch.second.buffer[0..match.capture_count] };
@@ -293,13 +293,16 @@ fn holds(predicate: Predicate, match: ts.QueryMatch, buffers: Buffers, text: []c
     const nodes = capturesOf(match, predicate.subject(), buffers.a);
     const result = switch (predicate) {
         .any_of => |q| for (nodes) |node| {
-            if (oneOfText(node.text(text), q.values) != q.positive) break false;
+            if (oneOfText(node.text(text), q.values, q.affix) != q.positive) break false;
+        } else true,
+        .any_word => |q| for (nodes) |node| {
+            if (nameHasWord(node.text(text), q.values) != q.positive) break false;
         } else true,
         .ancestor => |q| for (nodes) |node| {
-            if (hasAncestor(node, q.kinds) != q.positive) break false;
+            if (hasAnyAncestorKind(node, q.kinds) != q.positive) break false;
         } else true,
         .kind => |q| for (nodes) |node| {
-            if (oneOfText(std.mem.span(ts.ts_node_type(node)), q.kinds) != q.positive) break false;
+            if (oneOfText(std.mem.span(ts.ts_node_type(node)), q.kinds, .whole) != q.positive) break false;
         } else true,
         .empty => |q| for (nodes) |node| {
             if ((ts.ts_node_named_child_count(node) == 0) != q.positive) break false;
@@ -313,11 +316,29 @@ fn holds(predicate: Predicate, match: ts.QueryMatch, buffers: Buffers, text: []c
 
 const Sense = struct { positive: bool, any: bool };
 
-fn oneOfText(text: []const u8, values: []const []const u8) bool {
+/// Whether one of the words of the identifier `name`, split as Words splits camelCase and
+/// snake_case, is one of `words`, ignoring case. This is what a query's #any-word? tests.
+fn nameHasWord(name: []const u8, words: []const []const u8) bool {
+    if (words.len == 0) assert.panic("#any-word? lists no words to look for in '{s}'; give it at least one in the language's .scm files", .{name});
+    var split: Words = .{ .text = name };
+    while (split.next()) |word| {
+        for (words) |w| if (std.ascii.eqlIgnoreCase(word, w)) return true;
+    }
+    if (split.at != name.len) assert.panic("splitting '{s}' into words stopped at byte {d}", .{ name, split.at });
+    return false;
+}
+
+/// Whether `text` is one of `values`, or, as `affix` says, starts or ends with one of them.
+fn oneOfText(text: []const u8, values: []const []const u8, affix: Affix) bool {
     if (values.len == 0) assert.panic("#any-of? lists no values to compare '{s}' with; give #any-of? at least one value in the language's .scm files", .{text});
     for (values) |v| {
         if (v.len == 0) assert.panic("#any-of? lists an empty value alongside '{s}'; remove it from the query", .{values[0]});
-        if (std.mem.eql(u8, text, v)) return true;
+        const matches = switch (affix) {
+            .whole => std.mem.eql(u8, text, v),
+            .prefix => std.mem.startsWith(u8, text, v),
+            .suffix => std.mem.endsWith(u8, text, v),
+        };
+        if (matches) return true;
     }
     return false;
 }
@@ -326,7 +347,7 @@ fn oneOfText(text: []const u8, values: []const []const u8) bool {
 fn equalTexts(a: []const ts.Node, b: []const ts.Node, sense: Sense, text: []const u8) bool {
     const n = @min(a.len, b.len);
     if (n > a.len or n > b.len) assert.panic("compared {d} pairs of {d} and {d} captures; equalTexts() must compare pairs up to the shorter list, so check its loop", .{ n, a.len, b.len });
-    var result = true;
+    var result = !sense.any;
     for (a[0..n], b[0..n]) |x, y| {
         result = std.mem.eql(u8, x.text(text), y.text(text)) == sense.positive;
         if (result == sense.any) break;
@@ -338,11 +359,17 @@ fn equalTexts(a: []const ts.Node, b: []const ts.Node, sense: Sense, text: []cons
 /// `#eq? @a "text"`: each capture's text is `value`; with `any`, at least one is.
 fn equalToString(nodes: []const ts.Node, value: []const u8, sense: Sense, text: []const u8) bool {
     if (nodes.len > 0 and ts.ts_node_end_byte(nodes[0]) > text.len) assert.panic("comparing a capture that ends at byte {d} of a {d}-byte source; pass the source the tree was parsed from", .{ ts.ts_node_end_byte(nodes[0]), text.len });
-    var result = true;
+    var result = !sense.any;
     for (nodes) |x| {
         result = std.mem.eql(u8, x.text(text), value) == sense.positive;
         if (result == sense.any) break;
     }
     if (nodes.len == 0 and !result) assert.panic("#eq? with '{s}' failed with no captures to compare; the predicate's capture must be in the same pattern, so fix it in the language's .scm files", .{value});
     return result;
+}
+
+test "#any-eq? needs a matching pair, so no pairs never match" {
+    try std.testing.expect(!equalTexts(&.{}, &.{}, .{ .positive = true, .any = true }, ""));
+    try std.testing.expect(!equalTexts(&.{}, &.{}, .{ .positive = false, .any = true }, ""));
+    try std.testing.expect(equalTexts(&.{}, &.{}, .{ .positive = true, .any = false }, ""));
 }

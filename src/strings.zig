@@ -1,6 +1,8 @@
 //! Small comparisons of text that several checks share.
 const std = @import("std");
 const assert = @import("assert.zig");
+/// The most prefixes one table in languages/tables.zon lists.
+const max_prefixes = 16;
 
 /// Whether `needle` is one of the names in `haystack`, such as a call in a language's name table.
 pub fn contains(haystack: []const []const u8, needle: []const u8) bool {
@@ -9,6 +11,14 @@ pub fn contains(haystack: []const []const u8, needle: []const u8) bool {
         if (h.len == 0) assert.panic("a name table holds an empty entry while looking up '{s}'; remove it from the table", .{needle});
         if (std.mem.eql(u8, h, needle)) return true;
     }
+    return false;
+}
+
+/// Whether `text` starts with one of `prefixes`, such as a test name with a test prefix.
+pub fn startsWithAny(text: []const u8, prefixes: []const []const u8) bool {
+    if (text.len == 0) assert.panic("asked whether an empty text starts with one of {d} prefixes; skip empty texts before calling startsWithAny()", .{prefixes.len});
+    if (prefixes.len > max_prefixes) assert.panic("checking '{s}' against {d} prefixes; more than 16 means the table in languages/tables.zon is wrong", .{ text, prefixes.len });
+    for (prefixes) |prefix| if (std.mem.startsWith(u8, text, prefix)) return true;
     return false;
 }
 
@@ -70,4 +80,30 @@ pub fn header(text: []const u8) []const u8 {
     const result = std.mem.trimEnd(u8, line, " \t:{}");
     if (result.len > line_end) assert.panic("the first line of '{s}' came out longer than the line itself ({d} > {d}); header() must only trim the line, so check its slicing", .{ text[0..line_end], result.len, line_end });
     return result;
+}
+
+/// One line's value without its trailing comment: a `#` after whitespace, as YAML, TOML and INI
+/// write one. A quote counts only when it opens the value, as in `"a #b"`; in `it's # done` the
+/// apostrophe is part of the text, so the comment is still found.
+pub fn withoutComment(value: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, value, '\n') != null) assert.panic("'{s}' spans lines, but comments are stripped one line at a time", .{value});
+    const lead = value.len - std.mem.trimStart(u8, value, " \t").len;
+    const opening = if (lead < value.len) value[lead] else 0;
+    var from = lead;
+    if (opening == '"' or opening == '\'') {
+        from = if (std.mem.indexOfScalarPos(u8, value, lead + 1, opening)) |close| close + 1 else value.len;
+    }
+    if (from > value.len) assert.panic("looking for a comment past the end of '{s}', at byte {d}", .{ value, from });
+    while (std.mem.indexOfScalarPos(u8, value, from, '#')) |hash| {
+        if (hash > 0 and std.ascii.isWhitespace(value[hash - 1])) return std.mem.trimEnd(u8, value[0..hash], " \t");
+        from = hash + 1;
+    }
+    return std.mem.trimEnd(u8, value, " \t");
+}
+
+test "a comment is cut after whitespace, but not inside a value that opens with a quote" {
+    try std.testing.expectEqualStrings("needs: build", withoutComment("needs: build # after the build"));
+    try std.testing.expectEqualStrings("\"a #b\"", withoutComment("\"a #b\" # a comment"));
+    try std.testing.expectEqualStrings("echo it's done", withoutComment("echo it's done # the apostrophe is text"));
+    try std.testing.expectEqualStrings("issue#12", withoutComment("issue#12"));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const analysis = @import("analysis.zig");
 const assert = @import("assert.zig");
 const adapters = @import("adapters");
 const language = @import("language.zig");
@@ -9,8 +10,8 @@ const Facts = @import("facts.zig").Facts;
 
 const limits: memory.Limits = .{ .captures = 1 << 14, .depth = 1 << 10, .per_file = 1 << 12, .file_bytes = 4096, .text_bytes = 1 << 16, .definitions = 1 << 10, .functions = 1 << 10, .calls = 1 << 12 };
 
-fn everyRule() rules.Set {
-    var set: rules.Set = .{};
+fn everyRule() rules.RuleSet {
+    var set: rules.RuleSet = .{};
     for (rules.all) |r| set.include(r.name);
     if (set.len != rules.all.len) assert.panic("the fuzz rule set enabled {d} of {d} rules; a rule is missing from include()", .{ set.len, rules.all.len });
     if (!set.enabled(rules.all[set.len - 1].name)) assert.panic("the fuzz rule set does not enable '{s}', the last rule; build the fuzz rule set from every rule in rules.all", .{rules.all[set.len - 1].name});
@@ -23,7 +24,7 @@ var checkers: [language.count]?check.Checker = @splat(null);
 
 fn checkerFor(adapter: *const language.Adapter) !*const check.Checker {
     const slot = &checkers[language.indexOf(adapter)];
-    if (slot.* == null) slot.* = try check.Checker.initChecker(std.heap.page_allocator, try language.load(adapter), everyRule());
+    if (slot.* == null) slot.* = try check.Checker.initChecker(std.heap.page_allocator, try language.compileQueries(adapter), everyRule());
     const checker = &slot.*.?;
     const built = checker.loaded.adapter;
     if (built != adapter) assert.panic("the fuzz checker for {s} was built for {s}; checkerFor() keeps one slot per adapter", .{ adapter.name, built.name });
@@ -44,7 +45,7 @@ fn checkAnything(_: void, smith: *std.testing.Smith) anyerror!void {
     facts.path = "fuzz";
     facts.language = adapter.name;
     var scratch = try check.FileScratch.initCheckScratch(arena, limits);
-    const result = checker.check(.{ .scratch = &scratch, .text = &text, .facts = &facts }, source) catch |e| switch (e) {
+    const result = analysis.checkFile(checker, .{ .scratch = &scratch, .text = &text, .facts = &facts }, source) catch |e| switch (e) {
         error.LimitExceeded => return,
         else => return e,
     };

@@ -49,7 +49,13 @@
 ((boolean_literal) @literal.true
   (#eq? @literal.true "true"))
 
-(identifier) @expression.path
+; Names, field accesses and paths, for rules that look at the values an expression reads, as
+; Go's selector_expression and Java's field_access are: `self.config.nonce`, `Algorithm::RS256`.
+[
+  (identifier)
+  (field_expression)
+  (scoped_identifier)
+] @expression.path
 
 ((macro_invocation
   macro: (identifier) @_assert
@@ -63,6 +69,12 @@
     (string_literal) @assertion.message))
   (#any-of? @_assert "assert" "debug_assert" "assert_eq" "assert_ne" "debug_assert_eq" "debug_assert_ne"))
 
+; A check a test makes through a matcher macro (hamcrest2, assert_matches), so a test's checks
+; can be counted.
+((macro_invocation
+  macro: (identifier) @_check) @test.check
+  (#any-of? @_check "assert_that" "assert_matches"))
+
 ((match_arm
   pattern: (match_pattern
     (tuple_struct_pattern
@@ -75,6 +87,17 @@
     .)) @catch.swallowed
   (#eq? @_err "Err"))
 
+; A function named as an error handler whose body is empty drops every error passed to it.
+((function_item
+  name: (identifier) @_handler
+  body: (block
+    .
+    "{"
+    .
+    "}"
+    .)) @catch.swallowed
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
+
 (let_declaration
   pattern: "_"
   value: (call_expression)) @catch.swallowed
@@ -82,7 +105,11 @@
 (_
   (attribute_item
     (attribute
-      (identifier) @_test))
+      [
+        (identifier) @_test
+        (scoped_identifier
+          name: (identifier) @_test)
+      ]))
   .
   (function_item) @test.outer
   (#eq? @_test "test"))
@@ -92,8 +119,6 @@
   (while_expression)
   (for_expression)
 ] @loop.outer
-
-(function_item) @function.outer
 
 ; Parameter names, so findings can refer to them.
 (parameter
@@ -317,6 +342,24 @@
   (type_identifier)
 ] @reference.name
 
+; The type an impl block belongs to, which naming there doesn't keep alive, and the trait it
+; implements, which only that type, if reachable, keeps alive.
+(impl_item
+  type: [
+    (type_identifier) @reference.self
+    (generic_type
+      type: (type_identifier) @reference.self)
+  ])
+
+(impl_item
+  trait: [
+    (type_identifier) @reference.held
+    (generic_type
+      type: (type_identifier) @reference.held)
+    (scoped_type_identifier
+      name: (type_identifier) @reference.held)
+  ])
+
 ; Traits, and what types implement them, for single-impl-abstraction.
 (trait_item
   name: (type_identifier) @abstraction.name)
@@ -348,3 +391,153 @@
   operator: ["/" "%"]
   right: [(integer_literal) (float_literal)] @_zero_divisor) @finding.divide-by-zero
   (#any-of? @_zero_divisor "0" "00" "0.0" "0." "0x0" "0o0" "0b0"))
+
+; EXT-VERIFY-004: an attribute that turns a compiler or lint check off, directly or under cfg_attr.
+([
+  (attribute_item
+    (attribute
+      (identifier) @_lint_off))
+  (inner_attribute_item
+    (attribute
+      (identifier) @_lint_off))
+] @finding.relaxed-check
+  (#any-of? @_lint_off "allow" "expect"))
+
+([
+  (attribute_item
+    (attribute
+      (identifier) @_lint_when
+      arguments: (token_tree
+        (identifier) @_lint_off)))
+  (inner_attribute_item
+    (attribute
+      (identifier) @_lint_when
+      arguments: (token_tree
+        (identifier) @_lint_off)))
+] @finding.relaxed-check
+  (#eq? @_lint_when "cfg_attr")
+  (#any-of? @_lint_off "allow" "expect"))
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+
+((macro_invocation
+  macro: (identifier) @_assert
+  (token_tree) @test.value) @test.constant
+  (#any-of? @_assert "assert" "debug_assert" "assert_eq" "assert_ne" "debug_assert_eq" "debug_assert_ne"))
+
+; Attributes are siblings of their declaration and belong in its inference source.
+(attribute_item) @unit.prefix
+
+; A file's top-level `use` declarations, for cyclic-import, each marked @import.statement: the
+; module path each names and what it takes from it, written as it is, such as `Order`, `*` or
+; `ledger::Line` in a list. `mod billing;` only declares a child module, so it makes no edge;
+; `use` inside a function or an inline `mod tests` is not at the top level.
+(source_file
+  (use_declaration
+    argument: (scoped_identifier
+      name: (identifier) @import.name) @import.module) @import.statement)
+
+(source_file
+  (use_declaration
+    argument: (use_as_clause
+      path: (scoped_identifier
+        name: (identifier) @import.name) @import.module)) @import.statement)
+
+(source_file
+  (use_declaration
+    argument: (scoped_use_list
+      path: (_) @import.module
+      list: (use_list
+        (_) @import.name))) @import.statement)
+
+(source_file
+  (use_declaration
+    argument: (use_wildcard
+      (_) @import.module
+      "*" @import.name)) @import.statement)
+
+; Data layout: a collection whose elements each sit behind their own pointer, so walking it follows
+; a pointer per element; a boxed trait object is left alone, since it can't be stored inline.
+(generic_type
+  (type_identifier) @_collection
+  (type_arguments
+    (generic_type
+      (type_identifier) @_box
+      (type_arguments
+        .
+        (_) @_boxed)))
+  (#any-of? @_collection "Vec" "VecDeque" "LinkedList" "HashMap" "BTreeMap" "HashSet" "BTreeSet")
+  (#any-of? @_box "Box" "Rc" "Arc")
+  (#not-kind-eq? @_boxed "dynamic_type")) @finding.pointer-collection
+
+; Data layout: a struct whose fields sit in the order they are written, each stored member, the
+; type that sizes it, members that take no room in it, and ones whose size can't be read.
+((attribute_item
+  (attribute
+    (identifier) @_repr
+    arguments: (token_tree
+      (identifier) @_c)))
+  .
+  (struct_item) @layout.struct
+  (#eq? @_repr "repr")
+  (#eq? @_c "C"))
+
+(field_declaration
+  type: (_) @layout.field) @layout.member
+
+; A function actix-web calls for a route, as #[get("/orders")] registers it, alone or beside one
+; other attribute.
+(_
+  (attribute_item
+    (attribute
+      (identifier) @_route))
+  .
+  (function_item) @route.handler
+  (#any-of? @_route "get" "post" "put" "patch" "delete" "route"))
+
+(_
+  (attribute_item
+    (attribute
+      (identifier) @_route))
+  .
+  (attribute_item)
+  .
+  (function_item) @route.handler
+  (#any-of? @_route "get" "post" "put" "patch" "delete" "route"))
+
+; A function the tracing crate's #[instrument] wraps in a span, and a span its macros start.
+(_
+  (attribute_item
+    (attribute
+      (identifier) @_span))
+  .
+  (function_item) @span.start
+  (#eq? @_span "instrument"))
+
+(_
+  (attribute_item
+    (attribute
+      (identifier) @_span))
+  .
+  (attribute_item)
+  .
+  (function_item) @span.start
+  (#eq? @_span "instrument"))
+
+((macro_invocation
+  macro: [
+    (identifier) @_span
+    (scoped_identifier
+      name: (identifier) @_span)
+  ]) @span.start
+  (#any-of? @_span "span" "info_span" "debug_span" "trace_span" "warn_span" "error_span"))
+
+; A function passed to a call, which runs it: a request handler when the call registers a route.
+(call_expression
+  arguments: (arguments
+    (closure_expression) @call.handler))
+
+; Text format! builds at runtime.
+((macro_invocation
+  macro: (identifier) @_format) @string.built
+  (#eq? @_format "format"))

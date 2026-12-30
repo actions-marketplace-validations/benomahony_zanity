@@ -4,6 +4,8 @@
 const std = @import("std");
 const assert = @import("assert.zig");
 const memory = @import("memory.zig");
+/// The longest attribute value sent.
+const max_value_bytes = 1 << 16;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -69,7 +71,7 @@ pub const Telemetry = struct {
             .spans = try .initBounded(gpa, max_spans, "telemetry spans between flushes"),
             .values = try .initBounded(gpa, max_attributes, "telemetry attributes between flushes"),
             .text = try .initText(gpa, text_bytes),
-            .body = try memory.reserve(gpa, u8, body_bytes),
+            .body = try memory.reserveUninitialized(gpa, u8, body_bytes),
         };
         if (traces == null and !std.mem.endsWith(u8, telemetry.url, "/v1/traces")) assert.panic("posting traces to {s}, not the endpoint's /v1/traces", .{telemetry.url});
         return telemetry;
@@ -83,9 +85,9 @@ pub const Telemetry = struct {
     }
 
     /// Whether spans are waiting for the next flush.
-    pub fn pending(self: *const Telemetry) bool {
-        if (self.spans.len > max_spans) assert.panic("{d} spans pending in room for {d}", .{ self.spans.len, max_spans });
-        if (self.spans.len == 0 and self.values.len != 0) assert.panic("{d} attributes pending with no span to own them", .{self.values.len});
+    pub fn hasUnflushedSpans(self: *const Telemetry) bool {
+        if (self.spans.len > max_spans) assert.panic("{d} spans pending in room for {d}; fix Telemetry.record() to enforce the bound", .{ self.spans.len, max_spans });
+        if (self.spans.len == 0 and self.values.len != 0) assert.panic("{d} attributes pending with no span to own them; clear them with their span", .{self.values.len});
         return self.spans.len > 0;
     }
 
@@ -117,7 +119,7 @@ pub const Telemetry = struct {
     pub fn flush(self: *Telemetry) !void {
         if (self.url.len == 0) assert.panic("flushing telemetry with no URL to post to; initTelemetry() returns null without one", .{});
         defer self.clear();
-        if (!self.pending() or self.failed) return;
+        if (!self.hasUnflushedSpans() or self.failed) return;
         const body = try self.encode();
         const result = self.client.fetch(.{
             .location = .{ .url = self.url },
@@ -140,13 +142,13 @@ pub const Telemetry = struct {
         self.spans.clear();
         self.values.clear();
         self.text.used = 0;
-        if (self.pending()) assert.panic("{d} spans still pending after clear()", .{self.spans.len});
-        if (self.text.used != 0) assert.panic("telemetry text holds {d} bytes after clear()", .{self.text.used});
+        if (self.hasUnflushedSpans()) assert.panic("{d} spans still pending after clear(); fix Telemetry.clear() to empty spans and values", .{self.spans.len});
+        if (self.text.used != 0) assert.panic("telemetry text holds {d} bytes after clear(); fix Telemetry.clear() to reset text", .{self.text.used});
     }
 
     /// The pending spans as one OTLP `ExportTraceServiceRequest`.
     fn encode(self: *Telemetry) ![]const u8 {
-        if (!self.pending()) assert.panic("encoding an export request with no spans; flush() returns before encoding nothing", .{});
+        if (!self.hasUnflushedSpans()) assert.panic("encoding an export request with no spans; flush() returns before encoding nothing", .{});
         const resource = [_]KeyValue{
             .{ .key = "service.name", .value = .{ .stringValue = "zanity" } },
             .{ .key = "service.version", .value = .{ .stringValue = self.version } },
@@ -157,39 +159,66 @@ pub const Telemetry = struct {
         }} };
         var out: Io.Writer = .fixed(self.body);
         std.json.Stringify.value(request, .{ .emit_null_optional_fields = false }, &out) catch {
-            memory.exceeded = "bytes of one telemetry export";
+            memory.setExceededLimit("bytes of one telemetry export");
             return error.LimitExceeded;
         };
-        if (out.buffered().len < self.spans.len) assert.panic("encoded {d} spans in {d} bytes", .{ self.spans.len, out.buffered().len });
+        if (out.buffered().len < self.spans.len) assert.panic("encoded {d} spans in {d} bytes; fix encode() to serialize every pending span", .{ self.spans.len, out.buffered().len });
         return out.buffered();
     }
 };
 
+/// The variable's value, or null when it is unset, blank, or too long to be an address.
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     const v = value orelse return null;
-    if (v.len > 1 << 16) assert.panic("an OTLP endpoint variable is {d} bytes long; check what set it", .{v.len});
+    if (v.len > max_value_bytes) return null;
     const trimmed = std.mem.trim(u8, v, " ");
-    if (trimmed.len > v.len) assert.panic("trimming '{s}' lengthened it", .{v});
+    if (trimmed.len > v.len) assert.panic("trimming '{s}' lengthened it; trim only spaces off the ends", .{v});
+    if (trimmed.len > max_value_bytes) assert.panic("kept a {d}-byte value past the {d}-byte limit; check the length before trimming", .{ trimmed.len, max_value_bytes });
     return if (trimmed.len == 0) null else v;
 }
 
 /// The headers of `OTEL_EXPORTER_OTLP_HEADERS`: comma-separated `name=value` pairs whose values
-/// may be percent-encoded, as Logfire's `Authorization=<token>` is written.
-pub fn initHeaders(gpa: Allocator, text: []const u8) ![]const std.http.Header {
-    const headers = try gpa.alloc(std.http.Header, max_headers);
-    var count: usize = 0;
-    var pairs = std.mem.tokenizeScalar(u8, text, ',');
-    for (0..max_headers) |_| {
-        const pair = pairs.next() orelse break;
+/// may be percent-encoded, as Logfire's `Authorization=<token>` is written. The caller owns
+/// the returned slice and every name/value; freeHeaders() releases all of them.
+pub fn initHeaders(gpa: Allocator, operator_config: []const u8) ![]const std.http.Header {
+    // The operator supplies exporter configuration, including reusable collector credentials.
+    // Split its encoded pairs before decoding values, so encoded commas remain in their value.
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    errdefer {
+        for (headers.items) |header| {
+            gpa.free(header.name);
+            gpa.free(header.value);
+        }
+        headers.deinit(gpa);
+    }
+    try headers.ensureTotalCapacity(gpa, max_headers);
+    var pairs = std.mem.tokenizeScalar(u8, operator_config, ',');
+    while (pairs.next()) |pair| {
         const equals = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
         const name = std.mem.trim(u8, pair[0..equals], " ");
         if (name.len == 0) continue;
-        headers[count] = .{ .name = try gpa.dupe(u8, name), .value = std.Uri.percentDecodeInPlace(try gpa.dupe(u8, std.mem.trim(u8, pair[equals + 1 ..], " "))) };
-        count += 1;
-    } else if (pairs.next() != null) return error.TooManyHeaders;
-    if (count > max_headers) assert.panic("parsed {d} headers; at most {d} are read", .{ count, max_headers });
-    if (count > std.mem.count(u8, text, "=")) assert.panic("parsed {d} headers from {d} '=' signs; each header needs one", .{ count, std.mem.count(u8, text, "=") });
-    return headers[0..count];
+        if (headers.items.len == max_headers) return error.TooManyHeaders;
+        const owned_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned_name);
+        const encoded_value = try gpa.dupe(u8, std.mem.trim(u8, pair[equals + 1 ..], " "));
+        defer gpa.free(encoded_value);
+        const owned_value = try gpa.dupe(u8, std.Uri.percentDecodeInPlace(encoded_value));
+        headers.appendAssumeCapacity(.{ .name = owned_name, .value = owned_value });
+    }
+    if (headers.items.len > max_headers) assert.panic("parsed {d} headers; at most {d} are read; fix initHeaders() to stop at the limit", .{ headers.items.len, max_headers });
+    if (headers.items.len > std.mem.count(u8, operator_config, "=")) assert.panic("parsed {d} headers from {d} '=' signs; fix initHeaders() to require one per header", .{ headers.items.len, std.mem.count(u8, operator_config, "=") });
+    return headers.toOwnedSlice(gpa);
+}
+
+/// Releases the headers and strings returned by initHeaders(), using the same allocator.
+pub fn freeHeaders(gpa: Allocator, headers: []const std.http.Header) void {
+    if (headers.len > max_headers) assert.panic("freeing {d} exporter headers; initHeaders() returns at most {d}", .{ headers.len, max_headers });
+    for (headers) |header| {
+        if (header.name.len == 0) assert.panic("freeing an unnamed exporter header; freeHeaders() accepts only owned results of initHeaders()", .{});
+        gpa.free(header.name);
+        gpa.free(header.value);
+    }
+    gpa.free(headers);
 }
 
 test "OTLP headers are name=value pairs with percent-encoded values" {

@@ -4,23 +4,22 @@ const std = @import("std");
 const assert = @import("assert.zig");
 const ts = @import("ts.zig");
 const captures = @import("captures.zig");
-const rules = @import("rules.zig");
 const memory = @import("memory.zig");
 const check = @import("check.zig");
 const File = check.File;
-const Context = check.Context;
 const contains = check.contains;
-const header = check.header;
-const messages = @import("messages.zig");
-const hazards = @import("hazards.zig");
 const Edit = @import("facts.zig").Edit;
+/// The most values one assertion's message can show.
+pub const max_condition_values = 4;
+/// The most candidates considered for an assertion's values.
+const max_candidates = 8;
 
 /// The values an assertion condition reads, outermost first, without callees: at most `out.len`.
-pub fn conditionValues(self: *File, condition: ts.Node, out: *[4][]const u8) []const []const u8 {
+pub fn conditionValues(self: *File, condition: ts.Node, out: *[max_condition_values][]const u8) []const []const u8 {
     const start = ts.ts_node_start_byte(condition);
     const end = ts.ts_node_end_byte(condition);
     if (start > end or end > self.source.len) assert.panic("{s}: the condition spans bytes {d}..{d} of a {d}-byte file; pass the @assertion.condition node from the tree parsed from this file", .{ self.work.facts.path, start, end, self.source.len });
-    var widest: [8]ts.Node = undefined;
+    var widest: [max_candidates]ts.Node = undefined;
     const found = widestPaths(self, start, end, &widest);
     var count: usize = 0;
     for (widest[0..found]) |node| {
@@ -73,7 +72,7 @@ fn boundInside(self: *File, start: u32, end: u32, path: []const u8) bool {
     const root_end = rootLength(path);
     if (root_end == 0) assert.panic("{s}: the value '{s}' does not start with a name; skip values that don't start with a name before calling boundInside()", .{ self.work.facts.path, path });
     const names = self.checker.compiled.names;
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, captures.startsBefore);
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
         if (!std.mem.eql(u8, names[t.id].family, "local.definition")) continue;
@@ -86,8 +85,10 @@ fn boundInside(self: *File, start: u32, end: u32, path: []const u8) bool {
 fn widestPaths(self: *File, start: u32, end: u32, widest: *[8]ts.Node) usize {
     if (start > end) assert.panic("{s}: looking for values in bytes {d}..{d}, which run backwards; pass the condition's start before its end", .{ self.work.facts.path, start, end });
     var found: usize = 0;
-    for (self.index.triples) |t| {
-        if (t.id != self.v.expression_path or t.key.start < start or ts.ts_node_end_byte(t.node) > end) continue;
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, captures.startsBefore);
+    for (self.index.triples[first..]) |t| {
+        if (t.key.start > end) break;
+        if (t.id != self.v.expression_path or ts.ts_node_end_byte(t.node) > end) continue;
         if (found > 0) {
             const last = &widest[found - 1];
             if (t.key.start < ts.ts_node_end_byte(last.*)) {
@@ -166,7 +167,7 @@ pub fn writePlaceholder(self: *File, placeholder: []const u8, condition: []const
     if (std.mem.eql(u8, placeholder, "$condition")) {
         _ = try text.copy(condition);
     } else if (std.mem.eql(u8, placeholder, "$message")) {
-        try quote(text, condition, t.assertion_braces_doubled and values.len > 0);
+        try quote(text, condition, .{ .braces = t.assertion_braces_doubled and values.len > 0, .percent = t.assertion_percent_doubled and values.len > 0 });
     } else if (std.mem.eql(u8, placeholder, "$shown")) {
         for (values, 0..) |v, i| {
             if (i > 0) _ = try text.copy(", ");
@@ -174,7 +175,7 @@ pub fn writePlaceholder(self: *File, placeholder: []const u8, condition: []const
             _ = try text.copy(parts.first());
             var shown_name = true;
             while (parts.next()) |part| : (shown_name = false) {
-                if (shown_name) try quote(text, v, t.assertion_braces_doubled) else _ = try text.copy(v);
+                if (shown_name) try quote(text, v, .{ .braces = t.assertion_braces_doubled, .percent = t.assertion_percent_doubled }) else _ = try text.copy(v);
                 _ = try text.copy(part);
             }
         }
@@ -187,22 +188,35 @@ pub fn writePlaceholder(self: *File, placeholder: []const u8, condition: []const
 }
 
 /// Copies `code` into a string literal: quotes become apostrophes, whitespace runs one space,
-/// and braces double when the string is a format string.
-pub fn quote(text: *memory.Text, code: []const u8, doubled: bool) !void {
+/// and braces or `%` double when the string is a format string that reads them.
+pub fn quote(text: *memory.Text, code: []const u8, doubled: Doubled) !void {
     const before = text.used;
     if (before > text.buffer.len) assert.panic("expected the text buffer to hold its {d} used bytes, got {d} bytes of room; only copy() and format() may move used forward", .{ before, text.buffer.len });
     var spaced = false;
-    for (code) |c| {
+    for (code, 0..) |c, i| {
         const space = c == ' ' or c == '\n' or c == '\r' or c == '\t';
         defer spaced = space;
         if (space and spaced) continue;
-        _ = try text.copy(switch (c) {
-            '"' => "'",
-            '{' => if (doubled) "{{" else "{",
-            '}' => if (doubled) "}}" else "}",
-            '\n', '\r', '\t' => " ",
-            else => &.{c},
-        });
+        _ = try text.copy(quoted(code[i..][0..1], doubled));
     }
-    if (text.used - before > 2 * code.len) assert.panic("expected at most {d} quoted bytes for {d} of code, got {d}; quote() writes at most two bytes per byte of code, so check its switch", .{ 2 * code.len, code.len, text.used - before });
+    if (text.used - before > 2 * code.len) assert.panic("expected at most {d} quoted bytes for {d} of code, got {d}; quote() writes at most two bytes per byte of code, so check quoted()", .{ 2 * code.len, code.len, text.used - before });
+}
+
+/// Which characters a format string reads, so a literal one must be written twice.
+pub const Doubled = struct { braces: bool, percent: bool };
+
+/// What one byte of code becomes inside a string literal; `byte` is a slice of the code, so the
+/// byte returned unchanged outlives the call.
+fn quoted(byte: *const [1]u8, doubled: Doubled) []const u8 {
+    const out: []const u8 = switch (byte[0]) {
+        '"' => "'",
+        '{' => if (doubled.braces) "{{" else "{",
+        '}' => if (doubled.braces) "}}" else "}",
+        '%' => if (doubled.percent) "%%" else "%",
+        '\n', '\r', '\t' => " ",
+        else => byte,
+    };
+    if (out.len == 0 or out.len > 2) assert.panic("quoted the byte 0x{x} as {d} bytes; a byte becomes one byte or itself written twice", .{ byte[0], out.len });
+    if (out.len == 2 and !(out[0] == byte[0] and out[1] == byte[0])) assert.panic("quoted the byte '{c}' as '{s}'; only a byte the format string reads is written twice, as itself", .{ byte[0], out });
+    return out;
 }

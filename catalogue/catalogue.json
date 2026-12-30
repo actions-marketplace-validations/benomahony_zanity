@@ -34960,8 +34960,10 @@
       "upstream_detection_methods": [],
       "detection_methods": [],
       "detection_review": "unreviewed",
-      "implementation_status": "unsupported",
-      "rule_ids": [],
+      "implementation_status": "partial",
+      "rule_ids": [
+        "cyclic-import"
+      ],
       "tags": []
     },
     {
@@ -35287,8 +35289,10 @@
       ],
       "detection_methods": [],
       "detection_review": "unreviewed",
-      "implementation_status": "unsupported",
-      "rule_ids": [],
+      "implementation_status": "partial",
+      "rule_ids": [
+        "variadic-parameter"
+      ],
       "tags": []
     },
     {
@@ -36002,8 +36006,10 @@
       ],
       "detection_methods": [],
       "detection_review": "unreviewed",
-      "implementation_status": "unsupported",
-      "rule_ids": [],
+      "implementation_status": "partial",
+      "rule_ids": [
+        "goto-statement"
+      ],
       "tags": []
     },
     {
@@ -46237,8 +46243,10 @@
       "evidence_required": "Strongly connected components",
       "positive_example": "Two layers depend on one another despite acyclic policy",
       "negative_example": "Allowed intra-layer relationship without a forbidden cycle",
-      "implementation_status": "unsupported",
-      "rule_ids": [],
+      "implementation_status": "partial",
+      "rule_ids": [
+        "cyclic-import"
+      ],
       "cwe_mapping_status": "not_reviewed",
       "assessment_kind": "policy_violation",
       "classification_review": "proposed",
@@ -46367,6 +46375,7 @@
         "constant-assertion",
         "conversion-assertion",
         "guaranteed-length",
+        "guarded-assertion",
         "redundant-null-check",
         "restated-type"
       ],
@@ -46434,7 +46443,9 @@
       "negative_example": "Release is blocked on failure",
       "implementation_status": "partial",
       "rule_ids": [
-        "relaxed-check"
+        "relaxed-check",
+        "ungated-deployment",
+        "ungated-release"
       ],
       "cwe_mapping_status": "not_reviewed",
       "assessment_kind": "policy_violation",

@@ -3,24 +3,26 @@
 Heuristic and unreviewed: it reads platform and detection metadata, not the weakness itself.
 Treat each bucket as a starting point for review, never as a coverage claim.
 
-    python catalogue/triage.py        # writes catalogue/TRIAGE.md
+    python catalogue/triage.py           # writes catalogue/TRIAGE.md
+    python catalogue/triage.py --check   # fails if catalogue/TRIAGE.md is out of date
 """
 
+import argparse
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUR_LANGUAGES = {"Python", "JavaScript", "TypeScript", "Java", "Go", "Rust", "Zig"}
+OUR_LANGUAGES = {"Python", "JavaScript", "TypeScript", "Java", "Go", "Rust", "Zig", "C#", "ASP.NET", "Swift", "Lua", "Kotlin", "Odin", "Blood"}
 GENERIC = {"Not Language-Specific", "Interpreted", "Compiled", "Object-Oriented"}
 HARDWARE_WORDS = ("Hardware", "System on Chip", "Verilog", "VHDL")
-OTHER_LANGUAGES = {"C", "C++", "PHP", "C#", "Perl", "ASP.NET", "Memory-Unsafe", "Assembly", "Ruby", "Objective-C", "Swift", "Kotlin", "Shell"}
+OTHER_LANGUAGES = {"C", "C++", "PHP", "Perl", "Memory-Unsafe", "Assembly", "Ruby", "Objective-C", "Shell"}
 
 BUCKETS = {
     "mapped": "Has a zanity rule",
     "static": "Static analysis can find it (upstream says so); a candidate for a deterministic rule",
     "inference": "Visible in source but needs judgement; a candidate for a --infer question",
-    "other-languages": "Specific to languages zanity has no grammar for yet (C, C++, PHP, C#...)",
+    "other-languages": "Specific to languages zanity has no grammar for yet (C, C++, PHP, Perl...)",
     "hardware": "Hardware design weaknesses; not in software source",
     "abstract": "A class or pillar; covered through its more specific children",
     "deprecated": "Deprecated upstream; do not build new rules on it",
@@ -73,7 +75,7 @@ def bucket(entry: dict) -> str:
     return found
 
 
-def write_triage() -> None:
+def write_triage(check: bool) -> None:
     catalogue = json.loads((HERE / "catalogue.json").read_text())
     assert catalogue["entries"], "catalogue/catalogue.json has no entries; copy catalogue.json from the engineering-error-catalogue repository"
     groups: dict[str, list[dict]] = defaultdict(list)
@@ -90,18 +92,25 @@ def write_triage() -> None:
         "| Bucket | Families | Meaning |",
         "|---|---:|---|",
     ]
-    for name, meaning in BUCKETS.items():
-        lines.append(f"| {name} | {counts[name]} | {meaning} |")
+    lines += [f"| {name} | {counts[name]} | {meaning} |" for name, meaning in BUCKETS.items()]
     lines += ["", f"Total: {sum(counts.values())} families.", ""]
     for name in ("static", "inference"):
         lines += [f"## {name}: next candidates", "", "| ID | Kind | Title |", "|---|---|---|"]
         ranked = sorted(groups[name], key=lambda e: (e["assessment_kind"] != "defect", e.get("abstraction") != "Base", e["id"]))
         lines += [f"| {e['id']} | {e['assessment_kind']} | {e['title']} |" for e in ranked]
         lines.append("")
-    (HERE / "TRIAGE.md").write_text("\n".join(lines))
+    path = HERE / "TRIAGE.md"
+    text = "\n".join(lines)
+    if check:
+        if path.read_text() != text:
+            raise SystemExit("catalogue/TRIAGE.md does not match catalogue/catalogue.json; run python3 catalogue/triage.py and commit the result")
+        return
+    path.write_text(text)
     for name in BUCKETS:
         print(f"{name:20} {counts[name]}")
 
 
 if __name__ == "__main__":
-    write_triage()
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="fail if TRIAGE.md is out of date instead of writing it")
+    write_triage(parser.parse_args().check)

@@ -5,6 +5,9 @@ const assert = @import("assert.zig");
 const ts = @import("ts.zig");
 const check = @import("check.zig");
 const rules = @import("rules.zig");
+const data_layout = @import("data_layout.zig");
+/// The longest call chain walked before the tree must be wrong.
+const max_chain_links = 64;
 const File = check.File;
 const contains = check.contains;
 const header = check.header;
@@ -21,9 +24,16 @@ pub fn checkChain(self: *File, node: ts.Node) !void {
         if (self.index.marks(parent, link) and objectOf(parent).eql(node)) return;
     }
     if (self.inTest() or self.inTestFile()) return;
-    var links: u32 = 1;
-    var root = objectOf(node);
-    for (0..64) |_| {
+    var links: u32 = 0;
+    var root = node;
+    for (0..max_chain_links) |_| {
+        if (self.index.marks(root, self.v.chain_names)) {
+            const names = ts.ts_node_named_child_count(root);
+            if (names < 2) assert.panic("{s}: {f} holds {d} names, too few for a member access; put @chain.names only on a node with two or more", .{ self.work.facts.path, root.where(), names });
+            links = @min(links + names - 1, max_chain_links);
+            root = objectOf(root);
+            break;
+        }
         if (!self.index.marks(root, link)) break;
         links += 1;
         root = objectOf(root);
@@ -33,9 +43,10 @@ pub fn checkChain(self: *File, node: ts.Node) !void {
     // An object's own fields are its to use, so a chain from `self` starts at `self.field`.
     const own = contains(self.tables.self_receivers, start);
     if (own) links -|= 1;
+    try data_layout.checkFieldChain(self, node, links, start);
     if (links < rules.min_chain_links) return;
     if (!own and !ownName(self, start)) return;
-    if (links > 64) assert.panic("{s}: counted {d} links in the chain at {f}, past the 64 the loop allows; checkChain() must stop counting at its loop bound", .{ self.work.facts.path, links, node.where() });
+    if (links > max_chain_links) assert.panic("{s}: counted {d} links in the chain at {f}, past the max_chain_links the loop allows; checkChain() must stop counting at its loop bound", .{ self.work.facts.path, links, node.where() });
     try reportChain(self, node, links, if (own) ownField(header(node.text(self.source)), start) else start);
 }
 
@@ -44,7 +55,8 @@ fn reportChain(self: *File, node: ts.Node, links: u32, first: []const u8) !void 
     if (links < rules.min_chain_links) assert.panic("{s}: reporting a chain of {d} links, under the {d} reported; checkChain() returns before short ones", .{ self.work.facts.path, links, rules.min_chain_links });
     const chain = header(node.text(self.source));
     if (!try self.report(node, "message-chain", try self.say("'{s}' reaches through {d} objects, so this code breaks when any of them changes shape.", .{ chain, links - 1 }))) return;
-    self.s.diagnostics.last().?.fix = try askInstead(self, if (calledAt(self, node)) callTarget(chain) else chain, first);
+    const asked = if (calledAt(self, node)) callTarget(chain) else chain;
+    self.s.diagnostics.last().?.fix = try askInstead(self, if (asked.len < first.len) first else asked, first);
     if (self.s.diagnostics.last().?.fix.len == 0) assert.panic("{s}: the message-chain fix for '{s}' came out empty; say() always writes text", .{ self.work.facts.path, chain });
 }
 
@@ -65,6 +77,7 @@ fn askInstead(self: *File, chain: []const u8, first: []const u8) ![]const u8 {
     if (first.len == 0 or first.len > chain.len) assert.panic("{s}: the chain '{s}' starts from '{s}'; checkChain() passes a prefix of the chain", .{ self.work.facts.path, chain, first });
     if (!std.mem.startsWith(u8, chain, first)) assert.panic("{s}: the chain '{s}' doesn't start with '{s}'; pass the chain's own start", .{ self.work.facts.path, chain, first });
     const last_dot = std.mem.lastIndexOfScalar(u8, chain, '.') orelse return self.say("Ask '{s}' for what you need with a method of its own, or pass that value in.", .{first});
+    if (last_dot < first.len) return self.say("Ask '{s}' for what you need with a method of its own, or pass that value in.", .{first});
     const wanted = memberName(chain[last_dot + 1 ..]);
     const between = std.mem.trim(u8, chain[first.len..last_dot], ".");
     if (between.len == 0 or wanted.len == 0) return self.say("Ask '{s}' for what you need with a method of its own, or pass that value in.", .{first});

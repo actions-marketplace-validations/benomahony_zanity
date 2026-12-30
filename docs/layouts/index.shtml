@@ -1,0 +1,16 @@
+<extend template="base.shtml">
+<head id="head">
+</head>
+<main id="main">
+	<article class="home">
+		<h1 class="hero"><span class="logo"><b>[z]</b>anity</span><span class="prompt">zanity check</span></h1>
+		<p class="lede" :text="$page.description"></p>
+		<div class="content" :html="$page.content()"></div>
+		<footer class="pager">
+			<a class="next" href="$site.page('understanding').link()">
+				<small>Next</small>
+				<span>Understanding zanity</span>
+			</a>
+		</footer>
+	</article>
+</main>

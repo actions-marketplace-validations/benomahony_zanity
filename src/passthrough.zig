@@ -81,11 +81,12 @@ fn keywordValue(argument: []const u8) []const u8 {
 const Call = struct { callee: []const u8, arguments: []const u8 };
 
 /// The callee and argument text of a body that is a single call, after `return`, `await` or
-/// `try` and before a closing `;` or `}`.
+/// `try` and before a closing `;`, `}` or Lua's `end`.
 fn soleCall(body: []const u8) ?Call {
     if (body.len == 0) assert.panic("reading the call of an empty body; forwardedTo() passes a body with its first statement", .{});
     var text = std.mem.trim(u8, body, " \t\r\n");
     if (std.mem.endsWith(u8, text, "}")) text = std.mem.trimEnd(u8, text[0 .. text.len - 1], " \t\r\n");
+    if (text.len > 3 and std.mem.endsWith(u8, text, "end") and std.ascii.isWhitespace(text[text.len - 4])) text = std.mem.trimEnd(u8, text[0 .. text.len - 3], " \t\r\n");
     text = std.mem.trimEnd(u8, text, "; \t\r\n");
     for ([_][]const u8{ "return ", "await ", "try " }) |word| {
         if (std.mem.startsWith(u8, text, word)) text = std.mem.trimStart(u8, text[word.len..], " \t");
@@ -170,7 +171,7 @@ fn argumentEnd(text: []const u8, start: usize) usize {
             else => {},
         }
     }
-    if (at != text.len) assert.panic("an argument of '{s}' ran to {d}, past its end", .{ text, at });
+    if (at != text.len) assert.panic("an argument of '{s}' ran to {d}, past its end; stop argumentEnd() at the end of the command", .{ text, at });
     return at;
 }
 
@@ -180,10 +181,10 @@ test "a call that passes the parameters on unchanged is read as forwarding" {
     var arguments = Arguments{ .text = call.arguments };
     try std.testing.expectEqualStrings("'NFKC'", arguments.next().?);
     try std.testing.expectEqualStrings("name", arguments.next().?);
-    try std.testing.expect(arguments.next() == null);
+    try std.testing.expectEqual(null, arguments.next());
     try std.testing.expectEqualStrings("g", soleCall("  return try g(a, b);\n}").?.callee);
-    try std.testing.expect(soleCall("x = g(a)\nreturn x") == null);
-    try std.testing.expect(soleCall("yield object(a)") == null);
+    try std.testing.expectEqual(null, soleCall("x = g(a)\nreturn x"));
+    try std.testing.expectEqual(null, soleCall("yield object(a)"));
     try std.testing.expect(strings.decoratedAt("x = 1\n@agent.system_prompt\ndef f():\n", 27));
     try std.testing.expect(!strings.decoratedAt("x = 1\n\ndef f():\n", 7));
 }

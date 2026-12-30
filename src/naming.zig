@@ -1,62 +1,36 @@
 const std = @import("std");
+const name_words = @import("name_words.zig");
+pub const Words = name_words.Words;
+const tokenise = name_words.tokenise;
+const runEnd = name_words.runEnd;
+const joined = name_words.joined;
+const sameWords = name_words.sameWords;
+const conceptKey = name_words.conceptKey;
 const assert = @import("assert.zig");
 const strings = @import("strings.zig");
 const ts = @import("ts.zig");
-const Allocator = std.mem.Allocator;
+const captures = @import("captures.zig");
 const rules = @import("rules.zig");
 const memory = @import("memory.zig");
 const facts_module = @import("facts.zig");
 const Definition = facts_module.Definition;
+const Doc = facts_module.Doc;
+const documentation = @import("documentation.zig");
 const Facts = facts_module.Facts;
 const Finding = facts_module.Finding;
 const Tables = @import("language.zig").Tables;
 const check = @import("check.zig");
+/// How many other holders a duplicate-name fix names before counting the rest.
+const max_others_listed = 3;
 const Context = check.Context;
 const File = check.File;
 
-/// Words that give a name its direction, unless zanity.toml lists its own.
-const default_directional = [_][]const u8{ "to", "from", "before", "after", "src", "dst" };
+pub const Keyed = name_words.Keyed;
+pub const ConceptScratch = name_words.ConceptScratch;
+pub const exempt = name_words.exempt;
+pub const separators = name_words.separators;
 
-const max_tokens = 64;
-
-const Keyed = struct {
-    key: []const u8,
-    index: u32,
-
-    fn order(_: void, a: Keyed, b: Keyed) bool {
-        if (a.key.len == 0) assert.panic("definition {d} has an empty concept key; conceptKey always starts with the language name", .{a.index});
-        if (b.key.len == 0) assert.panic("definition {d} has an empty concept key; conceptKey always starts with the language name", .{b.index});
-        const by_key = std.mem.order(u8, a.key, b.key);
-        return if (by_key == .eq) a.index < b.index else by_key == .lt;
-    }
-};
-
-pub const ConceptScratch = struct {
-    keyed: memory.Bounded(Keyed),
-    spellings: memory.Bounded([]const u8),
-    kinds: memory.Bounded([]const u8),
-    unmarked: memory.Bounded([]const u8),
-    shapes: memory.Bounded([]const u8),
-    tokens: memory.Bounded([]const u8),
-    words: memory.Text,
-    directional: []const []const u8 = &default_directional,
-
-    pub fn initNamingScratch(gpa: Allocator, limits: memory.Limits) Allocator.Error!ConceptScratch {
-        if (limits.definitions == 0) assert.panic("memory.Limits.definitions is 0, so naming checks have no room for any name", .{});
-        if (limits.text_bytes == 0) assert.panic("memory.Limits.text_bytes is 0, so naming checks have no room to split names into words", .{});
-        return .{
-            .keyed = try .initBounded(gpa, limits.definitions, "definitions across all files"),
-            .spellings = try .initBounded(gpa, limits.definitions, "spellings of one concept"),
-            .kinds = try .initBounded(gpa, limits.definitions, "kinds of one concept"),
-            .unmarked = try .initBounded(gpa, limits.definitions, "unmarked spellings of one concept"),
-            .shapes = try .initBounded(gpa, limits.definitions, "spellings of one concept"),
-            .tokens = try .initBounded(gpa, max_tokens, "words in one name"),
-            .words = try .initText(gpa, limits.text_bytes),
-        };
-    }
-};
-
-pub fn crossCheck(s: *ConceptScratch, facts: *Facts, enabled: rules.Set, findings: *memory.Bounded(Finding)) error{LimitExceeded}!void {
+pub fn crossCheck(s: *ConceptScratch, facts: *Facts, enabled: rules.RuleSet, findings: *memory.Bounded(Finding)) error{LimitExceeded}!void {
     if (enabled.len == 0) assert.panic("cross-file naming checks ran with no rules enabled; runCheck always enables at least one", .{});
     const definitions = facts.definitions.items();
     std.mem.sort(Definition, definitions, {}, Definition.sourceOrder);
@@ -64,15 +38,6 @@ pub fn crossCheck(s: *ConceptScratch, facts: *Facts, enabled: rules.Set, finding
     if (enabled.enabled("name-drift")) try drift(s, facts.text, definitions, findings);
     if (enabled.enabled("duplicate-name")) try duplicates(s, facts.text, definitions, findings);
     if (findings.len - before > definitions.len * 2) assert.panic("naming checks reported {d} findings for {d} definitions; each definition can be in at most one drift and one duplicate", .{ findings.len - before, definitions.len });
-}
-
-/// Names with no words, like Go's blank identifier `_`, which say nothing a reader could confuse.
-pub fn exempt(name: []const u8) bool {
-    if (name.len == 0) assert.panic("asked whether an empty name is exempt from naming checks; the @name capture matched an empty node", .{});
-    if (std.mem.indexOfScalar(u8, name, 0) != null) assert.panic("'{s}' holds a NUL byte, which no identifier can; the @name capture matched past the name", .{name});
-    const wordless = std.mem.indexOfNone(u8, name, separators) == null;
-    if (wordless and std.mem.indexOfNone(u8, name, "_-") != null and std.mem.trim(u8, name, " \t\r\n").len > 0) assert.panic("'{s}' was taken as having no words though it holds more than separators; check separators", .{name});
-    return wordless;
 }
 
 pub fn protocolName(tables: *const Tables, name: []const u8) bool {
@@ -103,10 +68,96 @@ pub fn closeDefinition(self: *File, ctx: Context) !void {
     const at = ts.ts_node_start_point(name_node);
     const public = self.index.marks(ctx.node, self.v.visibility_public) or (self.tables.exported_by_case and std.ascii.isUpper(name[0]));
     const method = std.mem.eql(u8, ctx.kind, "function") and self.innermost(.function) != null and self.definedInClass();
-    const member = method or std.mem.eql(u8, ctx.kind, "method") or heldByFunctionOrClass(self, ctx.node);
+    const member = method or isMember(self, ctx);
     const prefixes = self.tables.private_prefixes;
-    const importable = if (prefixes.len > 0) std.mem.indexOfScalar(u8, prefixes, name[0]) == null else public;
-    try self.work.facts.define(name, if (method) "method" else ctx.kind, .{ .at = .{ at.row, at.column }, .public = public, .member = member, .importable = importable, .unmarked = try unmarkedName(self.work.facts.text, self.work.facts.path, self.tables, name) });
+    // A module exports names explicitly; elsewhere a name is importable unless marked private.
+    const importable = if (prefixes.len > 0 and !self.module) std.mem.indexOfScalar(u8, prefixes, name[0]) == null else public;
+    const scoped = try fileLocal(self, ctx, name, importable or member);
+    const doc = try typeDoc(self, ctx);
+    try self.work.facts.define(name, if (method) "method" else ctx.kind, .{ .at = .{ at.row, at.column }, .public = public, .member = member, .importable = importable, .unmarked = try unmarkedName(self.work.facts.text, self.work.facts.path, self.tables, name), .local = scoped.local, .delete = scoped.delete, .doc = doc });
+}
+
+/// The docstring of the type `ctx` declares, while term-doc-mismatch runs: the comments above it,
+/// or the docstring opening it. None for any other definition.
+fn typeDoc(self: *File, ctx: Context) error{LimitExceeded}!Doc {
+    if (ctx.family != .definition) assert.panic("{s}: reading the doc of {f}, a {t}; closeDefinition() passes definitions", .{ self.work.facts.path, ctx.node.where(), ctx.family });
+    if (!self.checker.enabled.enabled("term-doc-mismatch") or !facts_module.declaresType(ctx.kind)) return .{};
+    const declared = documentation.sourceWithComments(ctx.node, self.source, &self.index, self.checker.compiled.id("unit.prefix"));
+    const doc = try documentation.typeDoc(self.work.text, self.source, declared);
+    if (doc.end > self.source.len or doc.end < doc.start or (doc.end > 0 and doc.prefix.len == 0)) assert.panic("{s}: the doc of {f} spans bytes {d}..{d} of a {d}-byte file", .{ self.work.facts.path, ctx.node.where(), doc.start, doc.end, self.source.len });
+    return doc;
+}
+
+/// Whether only its file can refer to `name`, which another file or construct can `reach` when
+/// it is importable or a member, recorded as such; and the bytes `--fix` deletes to remove it,
+/// or 0 to 0 when it can't.
+fn fileLocal(self: *File, ctx: Context, name: []const u8, reach: bool) error{LimitExceeded}!Local {
+    if (name.len == 0) assert.panic("{s}: deciding whether a nameless definition {f} is local; closeDefinition() returns before an empty name", .{ self.work.facts.path, ctx.node.where() });
+    if (!self.tables.file_private or reach) return .{ .local = false };
+    if (self.checker.enabled.enabled("dead-symbol")) try self.s.names.private(facts_module.nameHash(name));
+    if (!strings.contains(&removable_kinds, ctx.kind)) return .{ .local = true };
+    const delete = wholeLines(self.source, ctx.node, self.tables);
+    if (delete[1] < delete[0]) assert.panic("{s}: deleting bytes {d}..{d} of '{s}', which run backwards; wholeLines() returns a start before its end", .{ self.work.facts.path, delete[0], delete[1], name });
+    return .{ .local = true, .delete = delete };
+}
+
+const Local = struct { local: bool, delete: [2]u32 = .{ 0, 0 } };
+
+/// Definitions `--fix` deletes when nothing refers to them: a name for another file or for
+/// something declared there, which only names what already exists.
+pub const removable_kinds = [_][]const u8{ "import", "alias" };
+
+/// The bytes of the whole lines `node` fills, with the line break after them, or 0 to 0 when
+/// other code shares those lines or a comment sits on the line above, which may be about it; a
+/// comment documenting the whole file is not.
+fn wholeLines(source: []const u8, node: ts.Node, tables: *const Tables) [2]u32 {
+    const start = ts.ts_node_start_byte(node);
+    const end = ts.ts_node_end_byte(node);
+    if (end <= start or end > source.len) assert.panic("a definition spans bytes {d}..{d} of a {d}-byte file; pass the source it was parsed from", .{ start, end, source.len });
+    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..start], '\n')) |at| at + 1 else 0;
+    if (std.mem.trim(u8, source[line_start..start], " \t").len > 0) return .{ 0, 0 };
+    const rest = std.mem.trimStart(u8, source[end..], " \t;");
+    if (rest.len > 0 and rest[0] != '\n') return .{ 0, 0 };
+    if (line_start > 0 and tables.line_comment.len > 0) {
+        const above_start = if (std.mem.lastIndexOfScalar(u8, source[0 .. line_start - 1], '\n')) |at| at + 1 else 0;
+        const above = std.mem.trimStart(u8, source[above_start .. line_start - 1], " \t");
+        const about_file = tables.module_comment.len > 0 and std.mem.startsWith(u8, above, tables.module_comment);
+        if (std.mem.startsWith(u8, above, tables.line_comment) and !about_file) return .{ 0, 0 };
+    }
+    const line_end = source.len - rest.len + @intFromBool(rest.len > 0);
+    if (line_end <= start or line_end > source.len) assert.panic("the lines of bytes {d}..{d} end at {d} of {d}; they end after the definition and inside the file", .{ start, end, line_end, source.len });
+    return .{ @intCast(line_start), @intCast(line_end) };
+}
+
+/// Whether any statement of the file is an `import` or `export`: whether `id`, the
+/// @module.syntax capture, is among the file's captures.
+pub fn usesModuleSyntax(id: ?captures.Id, found: []const captures.Triple, source: []const u8) bool {
+    const module = id orelse return false;
+    for (found) |t| {
+        if (t.id != module) continue;
+        if (ts.ts_node_end_byte(t.node) > source.len) assert.panic("an import or export ends at byte {d} of a {d}-byte file; pass the source its captures came from", .{ ts.ts_node_end_byte(t.node), source.len });
+        return true;
+    }
+    if (found.len > 0 and source.len == 0) assert.panic("{d} captures in an empty file; pass the source its captures came from", .{found.len});
+    return false;
+}
+
+/// Whether the definition belongs to something else, so that its name is only ever used through
+/// it: a method, a definition inside a function or class, or a function under a key of a table or
+/// object literal, marked @member.field.
+fn isMember(self: *File, ctx: Context) bool {
+    if (ctx.family != .definition) assert.panic("{s}: asking whether the {t} {f} is a member; only definitions are", .{ self.work.facts.path, ctx.family, ctx.node.where() });
+    if (ctx.kind.len == 0) assert.panic("{s}: the definition {f} has no kind; closeDefinition() checks it first", .{ self.work.facts.path, ctx.node.where() });
+    if (std.mem.eql(u8, ctx.kind, "method")) return true;
+    return self.index.marks(ctx.node, self.checker.compiled.id("member.field")) or heldByFunctionOrClass(self, ctx.node);
+}
+
+/// Whether `outer` holds nothing but `inner`, as `export function charge() {}` holds the function
+/// a textobject query marks the whole statement as.
+fn wraps(outer: ts.Node, inner: ts.Node) bool {
+    if (ts.ts_node_start_byte(inner) < ts.ts_node_start_byte(outer)) assert.panic("{f} starts before {f}, which is meant to hold it", .{ inner.where(), outer.where() });
+    if (ts.ts_node_end_byte(inner) > ts.ts_node_end_byte(outer)) assert.panic("{f} ends after {f}, which is meant to hold it", .{ inner.where(), outer.where() });
+    return ts.ts_node_named_child_count(outer) == 1 and ts.ts_node_named_child(outer, 0).eql(inner);
 }
 
 fn heldByFunctionOrClass(self: *File, node: ts.Node) bool {
@@ -118,79 +169,10 @@ fn heldByFunctionOrClass(self: *File, node: ts.Node) bool {
         const from = ts.ts_node_start_byte(held.node);
         const to = ts.ts_node_end_byte(held.node);
         if (from == start and to == end) continue;
-        if (from <= start and end <= to) return true;
+        if (from <= start and end <= to and !wraps(held.node, node)) return true;
     }
     if (self.s.contexts.len > self.s.contexts.capacity()) assert.panic("{s}: {d} open constructs in room for {d}; leave() must pop what enter() opened", .{ self.work.facts.path, self.s.contexts.len, self.s.contexts.capacity() });
     return false;
-}
-
-/// The bytes tokenise() splits words on: underscores, hyphens and whitespace.
-const separators = "_-" ++ std.ascii.whitespace;
-
-/// Splits a name into lowercase words, which live in `s.words` until its next reset.
-pub fn tokenise(s: *ConceptScratch, name: []const u8) error{LimitExceeded}![]const []const u8 {
-    if (name.len == 0) assert.panic("asked to split an empty name into words; the @name capture matched an empty node", .{});
-    s.tokens.clear();
-    var start: usize = 0;
-    for (0..name.len + 1) |i| {
-        const at_end = i == name.len;
-        const separator = !at_end and std.mem.indexOfScalar(u8, separators, name[i]) != null;
-        const boundary = !at_end and i > start and caseBoundary(name, i);
-        if (!at_end and !separator and !boundary) continue;
-        if (i > start) {
-            const word = try s.words.copy(name[start..i]);
-            _ = std.ascii.lowerString(@constCast(word), word);
-            try s.tokens.add(word);
-        }
-        start = if (separator) i + 1 else i;
-    }
-    if (s.tokens.len > name.len) assert.panic("'{s}' ({d} bytes) split into {d} words; a word needs at least one byte", .{ name, name.len, s.tokens.len });
-    return s.tokens.items();
-}
-
-/// The words of a name, split on anything not a letter or digit and where its case changes, as
-/// slices of the name: `parseHTTPRequest` gives parse, HTTP, Request.
-pub const Words = struct {
-    text: []const u8,
-    at: usize = 0,
-
-    pub fn next(self: *Words) ?[]const u8 {
-        if (self.at > self.text.len) assert.panic("reading words of '{s}' from byte {d}, past its end; next() must stop at the end", .{ self.text, self.at });
-        while (self.at < self.text.len and !std.ascii.isAlphanumeric(self.text[self.at])) self.at += 1;
-        if (self.at == self.text.len) return null;
-        const start = self.at;
-        self.at += 1;
-        while (self.at < self.text.len and std.ascii.isAlphanumeric(self.text[self.at]) and !caseBoundary(self.text, self.at)) self.at += 1;
-        if (self.at <= start) assert.panic("a word of '{s}' at byte {d} is empty; next() must take at least one byte", .{ self.text, start });
-        return self.text[start..self.at];
-    }
-};
-
-pub fn caseBoundary(name: []const u8, i: usize) bool {
-    if (i == 0 or i >= name.len) assert.panic("checked for a word boundary at byte {d} of '{s}' ({d} bytes); only bytes 1..{d} can start a word", .{ i, name, name.len, name.len -| 1 });
-    const previous = name[i - 1];
-    const current = name[i];
-    if (std.ascii.isUpper(current) and (std.ascii.isLower(previous) or std.ascii.isDigit(previous))) return true;
-    const acronym_end = std.ascii.isUpper(previous) and std.ascii.isUpper(current) and i + 1 < name.len and std.ascii.isLower(name[i + 1]);
-    if (acronym_end and i + 1 >= name.len) assert.panic("'{s}': an acronym ending at byte {d} needs a lowercase byte after it; caseBoundary() must end an acronym before its last capital", .{ name, i });
-    return acronym_end;
-}
-
-/// The language plus the name's words in sorted order, so that reorderings
-/// and respellings of the same words share a key.
-fn conceptKey(s: *ConceptScratch, language: []const u8, name: []const u8) error{LimitExceeded}![]const u8 {
-    const tokens = s.tokens.buffer[0..(try tokenise(s, name)).len];
-    std.mem.sort([]const u8, tokens, {}, strings.lessThan);
-    const start = s.words.used;
-    _ = try s.words.copy(language);
-    for (tokens) |token| {
-        _ = try s.words.copy(" ");
-        _ = try s.words.copy(token);
-    }
-    const key = s.words.buffer[start..s.words.used];
-    if (key.len <= language.len) assert.panic("the concept key for '{s}' is '{s}', with no words after the language {s}; conceptKey() must write the words after the language prefix", .{ name, key, language });
-    if (tokens.len == 0) assert.panic("'{s}' split into no words; names need at least one letter or digit", .{name});
-    return key;
 }
 
 fn drift(s: *ConceptScratch, text: *memory.Text, definitions: []const Definition, findings: *memory.Bounded(Finding)) error{LimitExceeded}!void {
@@ -240,6 +222,8 @@ fn keyedBy(s: *ConceptScratch, definitions: []const Definition, by: KeyBy) error
     for (definitions, 0..) |d, i| {
         if (exempt(d.name)) continue;
         if (by == .name and std.mem.eql(u8, d.kind, "method")) continue;
+        // An import or alias names a definition made elsewhere, so it is no second one.
+        if (strings.contains(&removable_kinds, d.kind)) continue;
         const key = switch (by) {
             .concept => try conceptKey(s, d.language, d.name),
             .name => try s.words.format("{s} {s} {s}", .{ d.language, d.scope, d.name }),
@@ -251,25 +235,6 @@ fn keyedBy(s: *ConceptScratch, definitions: []const Definition, by: KeyBy) error
     if (keyed.len > definitions.len) assert.panic("keyed {d} names from {d} definitions; keyedBy() adds at most one key per definition", .{ keyed.len, definitions.len });
     if (keyed.len > 1 and Keyed.order({}, keyed[keyed.len - 1], keyed[0])) assert.panic("the {d} keyed names came out unsorted; keyedBy() must sort them by key", .{keyed.len});
     return keyed;
-}
-
-fn runEnd(keyed: []const Keyed, start: usize) usize {
-    if (start >= keyed.len) assert.panic("asked for the run of names from {d}, past the {d} names; call runEnd() only with a start below the name count", .{ start, keyed.len });
-    var end = start + 1;
-    while (end < keyed.len and std.mem.eql(u8, keyed[end].key, keyed[start].key)) end += 1;
-    if (end <= start) assert.panic("the run of names from {d} ended at {d}; a run holds at least its first name, so runEnd() must start its scan after the first name", .{ start, end });
-    return end;
-}
-
-fn joined(text: *memory.Text, names: []const []const u8) error{LimitExceeded}![]const u8 {
-    if (names.len == 0) assert.panic("asked to list no names; a finding about names needs at least one", .{});
-    const start = text.used;
-    for (names, 0..) |name, i| {
-        if (i > 0) _ = try text.copy(", ");
-        _ = try text.copy(name);
-    }
-    if (text.used <= start) assert.panic("listing {d} names wrote nothing; names are never empty", .{names.len});
-    return text.buffer[start..text.used];
 }
 
 fn addUnique(list: *memory.Bounded([]const u8), value: []const u8) error{LimitExceeded}!void {
@@ -295,21 +260,6 @@ fn conventionOnly(definitions: []const Definition, run: []const Keyed, unmarked:
     return true;
 }
 
-/// Whether two names hold the same words in the same order, ignoring case and separators.
-fn sameWords(a: []const u8, b: []const u8) bool {
-    if (a.len == 0 or b.len == 0) assert.panic("comparing the words of '{s}' and '{s}', and one is empty; every definition records a non-empty unmarked name", .{ a, b });
-    if (std.mem.indexOfScalar(u8, a, 0) != null or std.mem.indexOfScalar(u8, b, 0) != null) assert.panic("comparing names containing a NUL byte: '{s}' and '{s}'; identifiers cannot contain NUL", .{ a, b });
-    var left: Words = .{ .text = a };
-    var right: Words = .{ .text = b };
-    for (0..a.len + 1) |_| {
-        const x = left.next();
-        const y = right.next();
-        if (x == null or y == null) return x == null and y == null;
-        if (!std.ascii.eqlIgnoreCase(x.?, y.?)) return false;
-    }
-    assert.panic("compared more words of '{s}' than it has bytes; Words.next() must move past at least a byte each time", .{a});
-}
-
 /// The spelling most of the definitions of one concept use, and how many use it.
 fn mostUsed(definitions: []const Definition, run: []const Keyed, names: []const []const u8) struct { name: []const u8, uses: usize } {
     if (names.len == 0 or run.len == 0) assert.panic("choosing a spelling from {d} names and {d} definitions; drift() passes at least two of each", .{ names.len, run.len });
@@ -327,8 +277,9 @@ fn mostUsed(definitions: []const Definition, run: []const Keyed, names: []const 
     return .{ .name = best, .uses = best_uses };
 }
 
-/// True when the names differ only in which side of a direction word each
-/// part sits, like `copyFromTo` and `copyToFrom`, which are distinct concepts.
+/// True when the names differ only in the order of their direction words or in which side of
+/// one each part sits, like `copyFromTo` and `copyToFrom`, or `inOutSine` and `outInSine`, which
+/// are distinct concepts.
 fn directionalNames(s: *ConceptScratch, names: []const []const u8) error{LimitExceeded}!bool {
     if (names.len < 2) assert.panic("comparing the direction words of {d} names; drift needs at least 2 spellings", .{names.len});
     s.shapes.clear();
@@ -338,6 +289,8 @@ fn directionalNames(s: *ConceptScratch, names: []const []const u8) error{LimitEx
         for (try tokenise(s, name)) |token| {
             if (strings.contains(s.directional, token)) {
                 sides += 1;
+                _ = try s.words.copy("|");
+                _ = try s.words.copy(token);
                 _ = try s.words.copy("|");
             } else {
                 _ = try s.words.copy(token);
@@ -377,7 +330,7 @@ fn othersFix(text: *memory.Text, definitions: []const Definition, sharers: []con
     var rest: usize = 0;
     for (sharers) |k| {
         if (k.index == self_index or !sharable(definitions[k.index])) continue;
-        if (listed == 3) {
+        if (listed == max_others_listed) {
             rest += 1;
             continue;
         }
@@ -425,28 +378,4 @@ fn duplicates(s: *ConceptScratch, text: *memory.Text, definitions: []const Defin
     }
     if (start != keyed.len) assert.panic("duplicate-name stopped at definition {d} of {d}; runEnd must reach the end", .{ start, keyed.len });
     if (findings.len - before > definitions.len) assert.panic("duplicate-name reported {d} findings for {d} definitions; each definition can be reported once", .{ findings.len - before, definitions.len });
-}
-
-test "names with no words, like Go's blank identifier, are exempt" {
-    try std.testing.expect(exempt("_"));
-    try std.testing.expect(exempt("__"));
-    try std.testing.expect(!exempt("_x"));
-}
-
-test "names split on separators, case changes and acronyms" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var s = try ConceptScratch.initNamingScratch(arena_state.allocator(), .{ .definitions = 4, .text_bytes = 256 });
-    const cases = .{
-        .{ "CustomerAccount", &[_][]const u8{ "customer", "account" } },
-        .{ "account_customer", &[_][]const u8{ "account", "customer" } },
-        .{ "HTTPServer", &[_][]const u8{ "http", "server" } },
-        .{ "parse2Json", &[_][]const u8{ "parse2", "json" } },
-        .{ "kebab-case name", &[_][]const u8{ "kebab", "case", "name" } },
-    };
-    inline for (cases) |c| {
-        const tokens = try tokenise(&s, c[0]);
-        try std.testing.expectEqual(c[1].len, tokens.len);
-        for (c[1], tokens) |want, got| try std.testing.expectEqualStrings(want, got);
-    }
 }

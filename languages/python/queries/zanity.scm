@@ -78,6 +78,12 @@
   (tuple)
 ] @literal.collection
 
+; Only a direct literal in the executable position can name a fixture process.
+[
+  (list . (string) @test.fixture_executable)
+  (tuple . (string) @test.fixture_executable)
+] @test.fixture_argv
+
 ((string
   (string_start) @_start) @string.format
   (#any-of? @_start "f\"" "f'" "f\"\"\"" "f'''" "F\"" "F'" "F\"\"\"" "F'''" "rf\"" "rf'" "rf\"\"\"" "rf'''" "rF\"" "rF'" "rF\"\"\"" "rF'''" "Rf\"" "Rf'" "Rf\"\"\"" "Rf'''" "RF\"" "RF'" "RF\"\"\"" "RF'''" "fr\"" "fr'" "fr\"\"\"" "fr'''" "fR\"" "fR'" "fR\"\"\"" "fR'''" "Fr\"" "Fr'" "Fr\"\"\"" "Fr'''" "FR\"" "FR'" "FR\"\"\"" "FR'''"))
@@ -208,6 +214,20 @@
     ]
     .)) @catch.swallowed
 
+; A function named as an error handler whose body is empty drops every error passed to it.
+; A decorated one, such as an abstract method, is wrapped in decorated_definition and left alone.
+([
+  (module
+    (function_definition
+      name: (identifier) @_handler
+      body: (block . (pass_statement) .)) @catch.swallowed)
+  (block
+    (function_definition
+      name: (identifier) @_handler
+      body: (block . (pass_statement) .)) @catch.swallowed)
+]
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
+
 (named_expression
   name: (_) @assignment.lhs
   value: (_) @assignment.rhs) @assignment.outer
@@ -261,6 +281,28 @@
     condition: [(false) (none)])
 ] @finding.constant-condition
 
+; A bare `yield` that can never run is how a function that only raises or returns is made a
+; generator, so @generator.marker is excused when the function has no other yield. `yield value`
+; and `yield from` are real code.
+(yield) @generator.yield
+
+((if_statement
+  condition: [(false) (none)]
+  consequence: (block
+    .
+    (yield) @_yield
+    .)) @generator.marker
+  (#eq? @_yield "yield"))
+
+((block
+  [
+    (return_statement)
+    (raise_statement)
+  ]
+  .
+  (yield) @generator.marker)
+  (#eq? @generator.marker "yield"))
+
 ; CWE-1077: exact equality with a floating-point literal other than zero.
 ((comparison_operator
   ["==" "!="]
@@ -291,6 +333,23 @@
   (raise_statement)
   .
   (_) @finding.unreachable-code)
+
+; What follows such a yield never runs either.
+((block
+  (return_statement)
+  .
+  (yield) @_yield
+  .
+  (_) @finding.unreachable-code)
+  (#eq? @_yield "yield"))
+
+((block
+  (raise_statement)
+  .
+  (yield) @_yield
+  .
+  (_) @finding.unreachable-code)
+  (#eq? @_yield "yield"))
 
 (block
   (break_statement)
@@ -420,6 +479,47 @@
   (#eq? @_self "self")
   (#any-of? @_check "assertEqual" "assertNotEqual" "assertTrue" "assertFalse" "assertIs" "assertIsNot" "assertIsNone" "assertIsNotNone" "assertIn" "assertNotIn" "assertIsInstance" "assertNotIsInstance" "assertRaises" "assertRaisesRegex" "assertAlmostEqual" "assertNotAlmostEqual" "assertGreater" "assertGreaterEqual" "assertLess" "assertLessEqual" "assertRegex" "assertNotRegex" "assertCountEqual" "assertDictEqual" "assertListEqual" "assertSetEqual" "assertTupleEqual" "assertSequenceEqual" "assertMultiLineEqual" "fail"))
 
+; A yes/no check of one comparison, which fails with "False is not true" and hides both sides.
+((call
+  function: (attribute
+    object: (identifier) @_self
+    attribute: (identifier) @_check)
+  arguments: (argument_list
+    .
+    (comparison_operator
+      .
+      (_) @opaque.left
+      operators: _ @opaque.key
+      (_) @opaque.right
+      .))) @finding.opaque-check
+  (#eq? @_self "self")
+  (#eq? @_check "assertTrue"))
+
+((call
+  function: (attribute
+    object: (identifier) @_self
+    attribute: (identifier) @_check)
+  arguments: (argument_list
+    .
+    (comparison_operator
+      .
+      (_) @opaque.left
+      operators: _ @opaque.key
+      (_) @opaque.right
+      .))) @finding.opaque-check @opaque.negated
+  (#eq? @_self "self")
+  (#eq? @_check "assertFalse"))
+
+; A check a test makes through PyHamcrest, imported or qualified.
+((call
+  function: (identifier) @_check) @test.check
+  (#eq? @_check "assert_that"))
+
+((call
+  function: (attribute
+    attribute: (identifier) @_check)) @test.check
+  (#eq? @_check "assert_that"))
+
 ; Statements that change state shared beyond a test: a global, or the process environment.
 (global_statement) @test.shared_state
 
@@ -533,6 +633,31 @@
 (return_statement
   (_) @expression.returned)
 
+; A call whose result something else ends, such as a span: a `with` block, the caller it is
+; returned to, or the object it is stored on.
+[
+  (with_item
+    value: (call) @call.handed_off)
+  (with_item
+    value: (as_pattern
+      (call) @call.handed_off))
+  (return_statement
+    (call) @call.handed_off)
+  (assignment
+    left: (attribute)
+    right: (call) @call.handed_off)
+]
+
+; The name a call's result is bound to, such as the span a start returns.
+(assignment
+  left: (identifier) @binding.name
+  right: (call) @binding.value)
+
+; A name stored on an object, which then owns what it holds.
+(assignment
+  left: (attribute)
+  right: (identifier) @binding.handed_off)
+
 ; Names the code refers to, for dead-symbol: every identifier other than where it is defined.
 (identifier) @reference.name
 
@@ -619,3 +744,127 @@
       (decorated_definition
         definition: (function_definition) @visibility.public @method.override)
     ]))
+
+; CWE-1056: a parameter that takes any number of arguments, in a function at module level or a
+; method of a class that extends nothing. A method of a class that extends another may override
+; one whose signature it must keep, and a function inside a function is usually a decorator's
+; wrapper, where *args and **kwargs pass every call through unchanged.
+(module
+  [
+    (function_definition
+    parameters: (parameters
+      [
+            (list_splat_pattern)
+            (dictionary_splat_pattern)
+            (typed_parameter
+              [
+                (list_splat_pattern)
+                (dictionary_splat_pattern)
+              ])
+          ] @finding.variadic-parameter))
+    (decorated_definition
+      definition: (function_definition
+        parameters: (parameters
+          [
+                (list_splat_pattern)
+                (dictionary_splat_pattern)
+                (typed_parameter
+                  [
+                    (list_splat_pattern)
+                    (dictionary_splat_pattern)
+                  ])
+              ] @finding.variadic-parameter)))
+  ])
+
+(class_definition
+  !superclasses
+  body: (block
+    [
+      (function_definition
+      parameters: (parameters
+        [
+              (list_splat_pattern)
+              (dictionary_splat_pattern)
+              (typed_parameter
+                [
+                  (list_splat_pattern)
+                  (dictionary_splat_pattern)
+                ])
+            ] @finding.variadic-parameter))
+      (decorated_definition
+        definition: (function_definition
+          parameters: (parameters
+            [
+                  (list_splat_pattern)
+                  (dictionary_splat_pattern)
+                  (typed_parameter
+                    [
+                      (list_splat_pattern)
+                      (dictionary_splat_pattern)
+                    ])
+                ] @finding.variadic-parameter)))
+    ]))
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+
+((call
+  function: (attribute object: (identifier) @_self attribute: (identifier) @_check)
+  arguments: (argument_list . (_) @test.value)) @test.constant
+  (#eq? @_self "self")
+  (#any-of? @_check "assertTrue" "assertFalse" "assertIsNone" "assertIsNotNone"))
+((call
+  function: (attribute object: (identifier) @_self attribute: (identifier) @_check)
+  arguments: (argument_list . (_) @test.value (_) @test.value)) @test.constant
+  (#eq? @_self "self")
+  (#any-of? @_check "assertEqual" "assertNotEqual" "assertGreater" "assertGreaterEqual" "assertLess" "assertLessEqual"))
+
+; A module's top-level imports, for cyclic-import: the module each names, the names a
+; `from ... import` takes from it, and the name `import` binds the whole module to. Imports under
+; `if TYPE_CHECKING:` or inside a function are not top-level, so they make no cycle at run time.
+; A name a `from ... import` takes may be a submodule, as `from . import billing` imports billing.py.
+(module
+  (import_from_statement
+    module_name: (_) @import.module
+    name: (dotted_name) @import.name @import.submodule) @import.statement)
+
+(module
+  (import_from_statement
+    module_name: (_) @import.module
+    name: (aliased_import
+      name: (dotted_name) @import.name @import.submodule)) @import.statement)
+
+(module
+  (import_from_statement
+    module_name: (_) @import.module
+    (wildcard_import) @import.name) @import.statement)
+
+(module
+  (import_statement
+    name: (dotted_name) @import.module @import.binding) @import.statement)
+
+(module
+  (import_statement
+    name: (aliased_import
+      name: (dotted_name) @import.module
+      alias: (identifier) @import.binding)) @import.statement)
+
+; An attribute read through a name, `billing.charge`, so each import counts the names it supplies.
+(attribute
+  object: (identifier) @import.via
+  attribute: (identifier) @import.used)
+
+(function_definition "async") @async.function
+
+((call
+  function: (attribute
+    object: (identifier) @_module
+    attribute: (identifier) @_blocking)) @finding.blocking-async-test
+  (#eq? @_module "subprocess")
+  (#any-of? @_blocking "run" "call" "check_call" "check_output" "getoutput" "getstatusoutput"))
+
+((call
+  function: (attribute
+    object: (identifier) @_module
+    attribute: (identifier) @_blocking)) @finding.blocking-async-test
+  (#eq? @_module "time")
+  (#eq? @_blocking "sleep"))

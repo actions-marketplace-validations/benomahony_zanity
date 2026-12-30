@@ -1,3 +1,5 @@
+//! The fixed limits zanity runs within. Everything is reserved at startup, so going over a limit
+//! is a reported error rather than an allocation failure partway through a check.
 const std = @import("std");
 const assert = @import("assert.zig");
 const Allocator = std.mem.Allocator;
@@ -8,31 +10,70 @@ pub const Limits = struct {
     captures: u32 = 1 << 21,
     depth: u32 = 1 << 12,
     per_file: u32 = 1 << 16,
-    findings: u32 = 1 << 18,
-    text_bytes: u32 = 1 << 26,
-    definitions: u32 = 1 << 18,
-    functions: u32 = 1 << 18,
-    calls: u32 = 1 << 20,
-    /// Distinct names each file refers to, summed over all files, for dead-symbol.
-    references: u32 = 1 << 22,
-    edges: u32 = 1 << 21,
+    // The run-wide limits below hold about four times the most that zanity check --rules all
+    // needed on dotnet/roslyn, kubernetes/kubernetes and microsoft/vscode, the largest codebases
+    // zig build bench is run on; the counts are the most any of the three needed.
+    /// 312,315 on kubernetes, which commits its vendor/ tree.
+    findings: u32 = 1 << 20,
+    /// 90 MB of names, paths and messages on roslyn.
+    text_bytes: u32 = 1 << 28,
+    /// 262,845 on roslyn.
+    definitions: u32 = 1 << 20,
+    /// 229,454 on roslyn.
+    functions: u32 = 1 << 20,
+    /// 543,780 on roslyn.
+    calls: u32 = 1 << 21,
+    /// Distinct names each file refers to, summed over all files, for dead-symbol: 2,981,595 on
+    /// kubernetes.
+    references: u32 = 1 << 24,
+    /// 3,591,986 call targets on roslyn, where a call reaches every overload it could mean.
+    edges: u32 = 1 << 24,
+    /// Top-level imports across all files, for cyclic-import: 161,262 on vscode.
+    imports: u32 = 1 << 20,
     ignore_patterns: u32 = 1 << 14,
     ignore_bytes: u32 = 1 << 20,
-    store_bytes: usize = 1 << 25,
+    /// SQLite's fixed heap: 46 MB at most on roslyn's first check, which keeps its 3 MB analyses.
+    /// SQLite only touches the pages it uses, so a larger heap doesn't raise the resident size.
+    store_bytes: usize = 1 << 28,
     /// One cached JSON result plus the fixed-buffer arena used to parse it.
     analysis_bytes: u32 = 1 << 25,
+    /// Analyses the store keeps, most recently used first; at about 10 KB each, about 320 MB.
+    cached_contexts: u32 = 16,
     judgement_bytes: u32 = 1 << 26,
+    /// Questions --infer asks in one run, across every function.
+    questions: u32 = 1 << 22,
+    embeddings: u32 = 1 << 17,
+    embedding_values: u32 = 1 << 27,
+    embedding_text_bytes: u32 = 1 << 27,
 };
 
 /// Which limit ran out, for the thread whose add() or copy() returned error.LimitExceeded.
-pub threadlocal var exceeded: []const u8 = "";
+threadlocal var exceeded: []const u8 = "";
+
+/// Sets the current worker's resource-limit label for its failure message.
+pub fn setExceededLimit(limit: []const u8) void {
+    if (limit.len == 0) assert.panic("recorded an empty exceeded limit '{s}'; name the resource the worker ran out of", .{limit});
+    if (std.mem.indexOfScalar(u8, limit, '\n') != null) assert.panic("exceeded limit '{s}' spans more than one line; give the resource a single-line name", .{limit});
+    exceeded = limit;
+}
+
+/// Returns the last limit exceeded by the current worker.
+pub fn exceededLimit() []const u8 {
+    if (std.mem.indexOfScalar(u8, exceeded, '\n') != null) assert.panic("exceeded limit '{s}' spans more than one line; keep its name on one line", .{exceeded});
+    if (std.mem.indexOfScalar(u8, exceeded, 0) != null) assert.panic("exceeded limit '{s}' contains a NUL; pass its text without a terminator", .{exceeded});
+    return exceeded;
+}
 
 /// Room for `n` items, left as the allocator returned it. `Allocator.alloc` fills memory in Debug
 /// builds, touching every page; zanity's buffers are sized for the largest input it accepts, so that
 /// fill cost a Debug run 800 MB however little it checked. Callers write each item before reading it.
-pub fn reserve(gpa: Allocator, comptime T: type, n: usize) Allocator.Error![]T {
+pub fn reserveUninitialized(gpa: Allocator, comptime T: type, n: usize) Allocator.Error![]T {
     if (n == 0) assert.panic("reserving no {s}; size the buffer from a memory.Limits field above 0", .{@typeName(T)});
-    const bytes = std.math.mul(usize, @sizeOf(T), n) catch return error.OutOfMemory;
+    comptime if (@sizeOf(T) == 0) @compileError("reserveUninitialized() needs a nonzero-sized type; zero-sized values need no backing storage");
+    if (n > std.math.maxInt(usize) / @sizeOf(T)) return error.OutOfMemory;
+    const bytes = @sizeOf(T) * n;
+    // This allocator primitive deliberately returns uninitialized backing storage. Every caller
+    // tracks its initialized prefix separately and writes an item before exposing it to readers.
     const raw = gpa.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;
     const items = @as([*]T, @ptrCast(@alignCast(raw)))[0..n];
     if (@intFromPtr(items.ptr) % @alignOf(T) != 0) assert.panic("reserved {d} {s} at 0x{x}, not {d}-byte aligned; rawAlloc must honour the alignment it is given", .{ n, @typeName(T), @intFromPtr(items.ptr), @alignOf(T) });
@@ -52,7 +93,7 @@ pub fn Bounded(comptime T: type) type {
         pub fn initBounded(gpa: Allocator, room: usize, what: []const u8) Allocator.Error!Self {
             if (room == 0) assert.panic("Bounded buffer for {s} was given capacity 0; check the matching field in memory.Limits", .{what});
             if (what.len == 0) assert.panic("Bounded buffer of capacity {d} has no description; pass what it holds so a full buffer can say which limit to raise", .{room});
-            return .{ .buffer = try reserve(gpa, T, room), .what = what };
+            return .{ .buffer = try reserveUninitialized(gpa, T, room), .len = 0, .what = what };
         }
 
         pub fn add(self: *Self, item: T) error{LimitExceeded}!void {
@@ -108,9 +149,9 @@ pub const Text = struct {
 
     pub fn initText(gpa: Allocator, capacity: usize) Allocator.Error!Text {
         if (capacity == 0) assert.panic("Text buffer was given capacity 0; check memory.Limits.text_bytes", .{});
-        const buffer = try reserve(gpa, u8, capacity);
+        const buffer = try reserveUninitialized(gpa, u8, capacity);
         if (buffer.len != capacity) assert.panic("Text buffer: asked for {d} bytes, the allocator returned {d}; check the allocator passed to initText()", .{ capacity, buffer.len });
-        return .{ .buffer = buffer };
+        return .{ .buffer = buffer, .used = 0 };
     }
 
     pub fn format(self: *Text, comptime fmt: []const u8, args: anytype) error{LimitExceeded}![]const u8 {

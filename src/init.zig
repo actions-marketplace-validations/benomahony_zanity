@@ -1,167 +1,221 @@
-//! `zanity init`: a zanity.toml with every setting written out and explained, so a project can
-//! start from the whole picture and delete what it doesn't need. Like the schema, it is written
-//! from the rules and limits in the code, so it never offers a setting or rule zanity lacks.
+//! Formats the same starter settings and catalogue as TOML or YAML.
 //! `zanity init --minimal` writes only the settings themselves, with no notes and no rule list.
 const std = @import("std");
 const assert = @import("assert.zig");
 const rules = @import("rules.zig");
-const config = @import("config.zig");
-const infer = @import("infer.zig");
+const options = @import("config_options.zig");
 const schema = @import("schema.zig");
 
 /// Directories that usually hold code a project doesn't own or keeps wrong on purpose.
 pub const usual_excludes = [_][]const u8{ "vendor", "third_party", "external", "testdata", "tests/fixtures", "test/fixtures", "tests/data", "fixtures" };
 
-/// What `zanity init` found in the project, for the notes and the excludes it turns on.
+pub const Format = enum { toml, yaml };
+
+/// Which known fixture or dependency directories `zanity init` should exclude.
 pub const Project = struct {
-    /// Files per language, as `adapters.all` orders the languages.
-    languages: []const Count,
     /// The entries of `usual_excludes` that exist in the project.
     present: []const []const u8,
     /// Write only the settings, without the notes and the list of every rule.
     minimal: bool = false,
-
-    pub const Count = struct { name: []const u8, files: usize };
+    format: Format = .toml,
 };
 
-/// Writes the whole zanity.toml: what applies to the whole project first, then the tables, and
-/// the long list of rules last, below everything else.
+/// Writes project options first, then categories, with the long rule list last.
 pub fn renderConfig(w: *std.Io.Writer, project: Project) !void {
-    if (project.present.len > usual_excludes.len) assert.panic("init found {d} usual excludes of {d}; pass only entries of init.usual_excludes that exist", .{ project.present.len, usual_excludes.len });
-    if (rules.all.len == 0) assert.panic("rules.all is empty, so zanity init would list no rules; add the rules back to src/rules.zig", .{});
-    if (project.minimal) return renderMinimal(w, project.present);
-    try w.print(
-        \\#:schema {s}
-        \\# zanity's settings for this project. Every line is optional: delete what you don't need.
-        \\# The first line lets TOML language servers complete and check this file as you type.
-        \\
-    , .{schema.url});
-    try renderFound(w, project);
-    try w.writeAll(
-        \\
-        \\# Paths zanity never checks, in .gitignore syntax, relative to this file. It already skips what
-        \\# .gitignore ignores, dot directories and build output.
-        \\
-    );
-    try renderExcludes(w, project.present);
-    try renderInferNotes(w);
-    try w.writeAll(
-        \\
-        \\[rules]
-        \\# Which rules run. "all" is every rule, including those off by default; leave `select` out to
-        \\# run only the defaults. `zanity check --rules a,b` overrides it for one run.
-        \\select = ["all"]
-        \\
-        \\# Rules to switch off everywhere. Every rule is listed here, with its severity, whether it is
-        \\# on by default, and how to fix what it finds; uncomment the ones you don't want.
-        \\disable = [
-        \\
-    );
-    try renderRuleList(w);
+    if (options.starter_categories.len == 0) assert.panic("init needs at least one starter category", .{});
+    if (rules.all.len == 0) assert.panic("rules.all is empty, so zanity init would list no rules", .{});
+    switch (project.format) {
+        .toml => {
+            try w.print("#:schema {s}\n", .{schema.url});
+            if (!project.minimal) try w.writeAll("# Zanity's settings for this project. Every line is optional.\n");
+        },
+        .yaml => if (!project.minimal) try w.print("# yaml-language-server: $schema={s}\n", .{schema.url}),
+    }
+    try renderExcludes(w, project);
+    var previous: []const []const u8 = &.{};
+    for (options.starter_categories) |category| {
+        if (project.minimal and !category.minimal) continue;
+        const shared = if (project.format == .yaml) commonPrefix(previous, category.path) else 0;
+        try renderCategory(w, category, .{ .project = project, .shared = shared });
+        previous = category.path;
+    }
+}
+
+/// YAML reuses parent mappings; TOML spells out each table's complete path.
+fn commonPrefix(left: []const []const u8, right: []const []const u8) usize {
+    if (right.len == 0) assert.panic("a starter category path cannot be empty", .{});
+    var shared: usize = 0;
+    for (left[0..@min(left.len, right.len)], right[0..@min(left.len, right.len)]) |a, b| {
+        if (!std.mem.eql(u8, a, b)) break;
+        shared += 1;
+    }
+    if (shared == right.len) assert.panic("YAML category '{s}' repeats a previously written parent", .{right[0]});
+    return shared;
+}
+
+const Layout = struct { format: Format, indent: usize = 0, commented: bool = false };
+
+fn renderCategory(w: *std.Io.Writer, category: options.Category, context: struct { project: Project, shared: usize = 0 }) !void {
+    const format = context.project.format;
+    const minimal = context.project.minimal;
+    if (category.path.len == 0 or category.options.len == 0) assert.panic("starter categories require a path and at least one option", .{});
+    if (context.shared >= category.path.len) assert.panic("category reuses {d} of {d} keys; each needs a new key", .{ context.shared, category.path.len });
+    try w.writeByte('\n');
+    if (!minimal) try writeDoc(w, context.shared * 2, category.doc);
+    switch (format) {
+        .toml => try writeTomlTable(w, category),
+        .yaml => try writeYamlKeys(w, category, context.shared),
+    }
+    const indent: usize = if (format == .yaml) category.path.len * 2 else 0;
+    for (category.options) |item| {
+        if (minimal and !item.minimal) continue;
+        if (!minimal) try writeDoc(w, indent, item.doc);
+        const layout: Layout = .{ .format = format, .indent = indent, .commented = category.example_only or !item.written };
+        if (!minimal and item.rule_catalogue) {
+            try writeOptionKey(w, item.key, layout);
+            try w.writeAll("[\n");
+            try renderRuleList(w, indent + 2);
+            try w.splatByteAll(' ', indent);
+            try w.writeAll("]\n");
+        } else try renderOption(w, item.key, item.example, layout);
+    }
+}
+
+fn writeTomlTable(w: *std.Io.Writer, category: options.Category) !void {
+    if (category.path.len == 0) assert.panic("a TOML table needs a path", .{});
+    try w.writeAll(if (category.example_only) "# [" else "[");
+    for (category.path, 0..) |part, i| {
+        if (i > 0) try w.writeByte('.');
+        if (part.len == 0) assert.panic("a TOML table path contains an empty part", .{});
+        if (std.mem.findNone(u8, part, bare_key) == null) {
+            try w.writeAll(part);
+        } else {
+            try std.json.Stringify.value(part, .{}, w);
+        }
+    }
     try w.writeAll("]\n");
 }
 
-/// Only the settings init chooses: the schema line, the excludes it found, and every rule.
-fn renderMinimal(w: *std.Io.Writer, present: []const []const u8) !void {
-    if (present.len > usual_excludes.len) assert.panic("{d} excludes found of {d} candidates; pass only entries of init.usual_excludes", .{ present.len, usual_excludes.len });
-    const before = w.end;
-    try w.print("#:schema {s}\n", .{schema.url});
-    if (present.len > 0) try renderExcludeList(w, present);
-    try w.writeAll("\n[rules]\nselect = [\"all\"]\ndisable = []\n");
-    if (w.end <= before) assert.panic("zanity init --minimal left the writer at byte {d}, where it started at {d}", .{ w.end, before });
+fn writeYamlKeys(w: *std.Io.Writer, category: options.Category, shared: usize) !void {
+    if (shared >= category.path.len) assert.panic("YAML needs a new mapping key after {d} shared keys", .{shared});
+    for (category.path[shared..], shared..) |key, i| {
+        if (key.len == 0) assert.panic("YAML mapping key at depth {d} is empty", .{i});
+        try w.splatByteAll(' ', i * 2);
+        if (category.example_only) try w.writeAll("# ");
+        try w.print("{f}:\n", .{std.json.fmt(key, .{})});
+    }
 }
 
-fn renderFound(w: *std.Io.Writer, project: Project) !void {
-    if (project.languages.len == 0) assert.panic("zanity init passed no language counts; pass one per language in adapters.all, even when it has no files", .{});
-    var total: usize = 0;
-    for (project.languages) |language| total += language.files;
-    if (total == 0) {
-        try w.writeAll("#\n# zanity init found no files in a language zanity checks; it checks Python, Zig, Go,\n# TypeScript, Rust and Java.\n");
-        return;
+fn writeDoc(w: *std.Io.Writer, indent: usize, doc: []const u8) !void {
+    if (doc.len == 0) return;
+    if (!std.unicode.utf8ValidateSlice(doc)) assert.panic("the {d}-byte starter documentation needs valid UTF-8", .{doc.len});
+    if (std.mem.findScalar(u8, doc, '\r') != null) assert.panic("starter documentation uses LF line endings", .{});
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |line| {
+        try w.splatByteAll(' ', indent);
+        try w.print("# {s}\n", .{line});
     }
-    try w.writeAll("#\n# zanity init found");
-    var shown: usize = 0;
-    for (project.languages) |language| {
-        if (language.files == 0) continue;
-        try w.print("{s} {d} {s} {s}", .{ if (shown == 0) "" else ",", language.files, language.name, if (language.files == 1) "file" else "files" });
-        shown += 1;
-    }
-    try w.writeAll(".\n");
-    if (shown > project.languages.len) assert.panic("init listed {d} languages of {d}; renderFound() must list each language once", .{ shown, project.languages.len });
 }
 
-/// One commented line per rule, `#   "name",  # severity, on or off by default. advice`.
-fn renderRuleList(w: *std.Io.Writer) !void {
+/// One commented line per rule written in src/rules.zig, `#   "name",  # severity, when it runs.
+/// advice`, then one for the catalogue questions together.
+fn renderRuleList(w: *std.Io.Writer, indent: usize) !void {
     var widest: usize = 0;
-    for (rules.all) |rule| widest = @max(widest, rule.name.len);
-    for (rules.all) |rule| {
+    for (rules.core) |rule| widest = @max(widest, rule.name.len);
+    for (rules.core) |rule| {
         if (rule.advice.len == 0) assert.panic("rule {s} has no advice for zanity init to show; give it an .advice in src/rules.zig", .{rule.name});
-        try w.print("  # \"{s}\",", .{rule.name});
+        try w.splatByteAll(' ', indent);
+        try w.print("# {f},", .{std.json.fmt(rule.name, .{})});
         try w.splatByteAll(' ', widest - rule.name.len + 1);
-        try w.print("# {t}, {s} by default. {s}\n", .{ rule.severity, if (rule.default) "on" else "off", rule.advice });
+        try w.print("# {t}, {s}. {s}\n", .{ rule.severity, rules.tier_descriptions.get(rule.tier), rule.advice });
     }
     if (widest == 0) assert.panic("every rule in rules.all has an empty name; give each a .name in src/rules.zig", .{});
+    try w.splatByteAll(' ', indent);
+    try w.print("# ...and {d} catalogue questions, named for their family such as \"cwe-89\" or \"ext-distributed-001\", that --infer asks about each function, file or the project's build files; select or disable them by name like any rule.\n", .{rules.catalogue.questions.len});
 }
 
-fn renderExcludes(w: *std.Io.Writer, present: []const []const u8) !void {
-    if (present.len > usual_excludes.len) assert.panic("{d} excludes found of {d} candidates; pass only entries of init.usual_excludes", .{ present.len, usual_excludes.len });
-    if (present.len == 0) {
-        try w.writeAll("# exclude = [\"vendor/\", \"tests/fixtures/\"]\n");
+fn renderExcludes(w: *std.Io.Writer, project: Project) !void {
+    if (project.present.len > usual_excludes.len) assert.panic("init found {d} usual excludes of {d}; pass only recognised exclusions", .{ project.present.len, usual_excludes.len });
+    if (!project.minimal) {
+        if (project.format == .toml) try w.writeByte('\n');
+        try writeDoc(w, 0, options.exclude.doc);
+    }
+    if (project.present.len == 0) {
+        if (!project.minimal) try renderOption(w, options.exclude.key, options.exclude.example, .{ .format = project.format, .commented = true });
         return;
     }
-    const before = w.end;
-    try w.writeAll("# zanity init turned on the ones below that exist in this project.\n");
-    try renderExcludeList(w, present);
-    if (w.end <= before) assert.panic("listing {d} excludes left the writer at byte {d}, where it started", .{ present.len, before });
+    var paths: [usual_excludes.len][]const u8 = undefined;
+    const patterns = exclusionPaths(project.present, &paths);
+    if (patterns.len != project.present.len) assert.panic("formed {d} exclude patterns for {d} directories", .{ patterns.len, project.present.len });
+    try renderOption(w, options.exclude.key, .{ .strings = patterns }, .{ .format = project.format });
 }
 
-fn renderExcludeList(w: *std.Io.Writer, present: []const []const u8) !void {
-    if (present.len == 0) assert.panic("writing an exclude list with nothing in it; write the commented example instead", .{});
-    try w.writeAll("exclude = [");
-    for (present, 0..) |dir, i| try w.print("{s}\"{s}/\"", .{ if (i == 0) "" else ", ", dir });
-    try w.writeAll("]\n");
-    if (present[0].len == 0) assert.panic("an empty directory name reached the excludes; init must pass only entries of usual_excludes", .{});
+fn exclusionPaths(present: []const []const u8, paths: *[usual_excludes.len][]const u8) []const []const u8 {
+    if (present.len > paths.len) assert.panic("found {d} conventions in {d} slots", .{ present.len, paths.len });
+    for (present, 0..) |name, i| {
+        if (name.len == 0) assert.panic("an empty directory name is not a conventional exclusion", .{});
+        paths[i] = for (usual_excludes, excluded_paths) |candidate, path| {
+            if (std.mem.eql(u8, candidate, name)) break path;
+        } else assert.panic("'{s}' is not a conventional exclusion", .{name});
+    }
+    return paths[0..present.len];
 }
 
-fn renderInferNotes(w: *std.Io.Writer) !void {
-    if (!(infer.default_threshold > 0 and infer.default_threshold <= 1)) assert.panic("infer.default_threshold is {d}, outside (0, 1]; set it between 0 and 1 in src/infer.zig", .{infer.default_threshold});
-    if (infer.default_concurrency > config.max_concurrency) assert.panic("the default concurrency {d} is above the most config allows, {d}; lower infer.default_concurrency or raise config.max_concurrency", .{ infer.default_concurrency, config.max_concurrency });
-    try w.print(
-        \\
-        \\# `zanity check --infer` also asks a decision model what code structure can't settle, such
-        \\# as whether an error message misleads. It sends only the source of the functions it asks
-        \\# about, and caches every answer. By default it asks TypeSafe's Jev, which needs
-        \\# TYPESAFE_API_KEY; any other System One server works, such as Kev on your own machine.
-        \\[infer]
-        \\# url = "http://127.0.0.1:8009"    # default: TYPESAFE_BASE_URL, then TypeSafe's API
-        \\# model = "kev-latest"             # default: TYPESAFE_DEFAULT_MODEL, then jev-latest
-        \\# api_key_env = "KEV_API_KEY"      # default: TYPESAFE_API_KEY; optional except for TypeSafe
-        \\# Requests sent to the model at once, 1 to {d}.
-        \\concurrency = {d}
-        \\# How sure the model must be for a judgement to become a finding, above 0 and at most 1: 0.9
-        \\# reports only what it is at least 90% sure of, and a lower value reports more.
-        \\threshold = {d}
-        \\
-        \\# Rules that don't report in some files, one table per pattern (.gitignore syntax, relative
-        \\# to this file). For example, end-to-end tests are meant to start processes and read files:
-        \\# [paths."tests/e2e/"]
-        \\# disable = ["process-in-test", "filesystem-in-test", "network-in-test"]
-        \\
-        \\# The project's words for things. Names that use a banned word, or an alias of a word the
-        \\# project settled on, are reported. Domains and contexts carry their own words; a context
-        \\# applies after a domain, and a definition can share its name with one in another context.
-        \\# [vocabulary]
-        \\# forbidden = ["util", "manager"]
-        \\#
-        \\# [vocabulary.synonyms]
-        \\# customer = ["client", "user"]
-        \\#
-        \\# [contexts.billing]
-        \\# include = ["src/billing/**"]
-        \\# forbidden = ["discount"]
-        \\#
-        \\# [contexts.billing.synonyms]
-        \\# invoice = ["bill", "statement"]
-        \\
-    , .{ config.max_concurrency, infer.default_concurrency, infer.default_threshold });
+const excluded_paths = blk: {
+    var paths: [usual_excludes.len][]const u8 = undefined;
+    for (usual_excludes, 0..) |dir, i| paths[i] = dir ++ "/";
+    break :blk paths;
+};
+
+const bare_key = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+
+fn writeOptionKey(w: *std.Io.Writer, key: []const u8, layout: Layout) !void {
+    if (key.len == 0) assert.panic("a starter option needs a key", .{});
+    if (layout.format == .toml and std.mem.findNone(u8, key, bare_key) != null) assert.panic("'{s}' is not a bare TOML option key", .{key});
+    try w.splatByteAll(' ', layout.indent);
+    if (layout.commented) try w.writeAll("# ");
+    switch (layout.format) {
+        .toml => try w.print("{s} = ", .{key}),
+        .yaml => try w.print("{f}: ", .{std.json.fmt(key, .{})}),
+    }
+}
+
+fn renderOption(w: *std.Io.Writer, key: []const u8, value: options.Value, layout: Layout) !void {
+    if (key.len == 0) assert.panic("a starter option needs a key", .{});
+    if (layout.format == .toml and layout.indent != 0) assert.panic("unexpected TOML indentation of {d} spaces", .{layout.indent});
+    try writeOptionKey(w, key, layout);
+    switch (value) {
+        .boolean => |enabled| try w.writeAll(if (enabled) "true" else "false"),
+        .integer => |number| try w.print("{d}", .{number}),
+        .decimal => |number| try w.print("{d}", .{number}),
+        .string => |item| try std.json.Stringify.value(item, .{}, w),
+        .strings => |items| {
+            try w.writeByte('[');
+            for (items, 0..) |item, i| {
+                if (i > 0) try w.writeAll(", ");
+                try std.json.Stringify.value(item, .{}, w);
+            }
+            try w.writeByte(']');
+        },
+    }
+    try w.writeByte('\n');
+}
+
+test "starter category examples can be enabled without rewriting the TOML" {
+    const config_toml = @import("config_toml.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    inline for (options.starter_categories) |category| {
+        var active = category;
+        var examples: [category.options.len]options.Option = category.options[0..category.options.len].*;
+        for (&examples) |*option| option.written = true;
+        active.options = &examples;
+        active.example_only = false;
+        try renderCategory(&out.writer, active, .{ .project = .{ .present = &.{} } });
+    }
+    const config = try config_toml.parseConfig(out.written());
+    try std.testing.expectEqualStrings(options.server_url, config.url.?);
+    try std.testing.expectEqualStrings(options.paths.path[1], config.paths[0].glob);
+    try std.testing.expectEqualStrings(options.contexts.path[1], config.scopes[0].name);
+    try std.testing.expect(config.rules.?.len > 0);
 }

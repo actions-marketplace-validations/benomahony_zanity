@@ -5,7 +5,12 @@ const assert = @import("assert.zig");
 const ts = @import("ts.zig");
 const check = @import("check.zig");
 const scope = @import("scope.zig");
-const test_quality = @import("test_quality.zig");
+const test_process = @import("test_process.zig");
+const test_layers = @import("test_layers.zig");
+/// The longest text inspected for a leading name.
+const max_name_text_bytes = 1 << 20;
+/// Assignments followed to find a temporary directory.
+const max_temp_hops = 3;
 const File = check.File;
 const Context = check.Context;
 const contains = check.contains;
@@ -28,18 +33,18 @@ pub fn checkIsolation(self: *File, ctx: Context, name: []const u8) !void {
     if (self.calleeIn(ctx, name, t.unmanaged_temp_calls)) |m| {
         _ = try self.report(at, "unmanaged-temp-in-test", try self.say("'{s}' makes a temporary file the test framework doesn't manage, so it can be left behind or collide with another test's.", .{m}));
     }
-    if (self.calleeIn(ctx, name, t.network_calls)) |m| {
+    if (test_layers.realCall(self, ctx, .{ .name = name, .table = t.network_calls })) |m| if (opens(self, ctx, m)) {
         _ = try self.report(at, "network-in-test", try self.say("'{s}' makes a real network request, so the test depends on a service being up and answering the same way every time.", .{m}));
-    }
+    };
     if (self.calleeIn(ctx, name, t.database_calls)) |m| if (!inMemory(self, ctx)) {
         _ = try self.report(at, "database-in-test", try self.say("'{s}' connects to a real database, so the test needs it running and can share rows with other tests.", .{m}));
     };
-    if (self.calleeIn(ctx, name, t.stdin_reads)) |m| {
+    if (test_layers.realCall(self, ctx, .{ .name = name, .table = t.stdin_reads })) |m| {
         _ = try self.report(at, "stdin-in-test", try self.say("'{s}' waits for someone to type, so the test hangs wherever nobody is at the keyboard, such as CI.", .{m}));
     }
-    if (self.calleeIn(ctx, name, t.process_calls)) |m| {
+    if (test_layers.realCall(self, ctx, .{ .name = name, .table = t.process_calls })) |m| if (!test_process.launchesFixture(self, ctx, m)) {
         _ = try self.report(at, "process-in-test", try self.say("'{s}' starts a real process, so the test depends on what the machine has installed and how fast it runs.", .{m}));
-    }
+    };
 }
 
 /// A statement captured as `@test.shared_state`, such as `global counter` or an assignment to
@@ -52,26 +57,110 @@ pub fn checkSharedStatement(self: *File, node: ts.Node) !void {
     if (self.s.diagnostics.len > self.s.diagnostics.capacity()) assert.panic("{s}: {d} findings in room for {d}; raise memory.Limits.per_file, or split the file", .{ self.work.facts.path, self.s.diagnostics.len, self.s.diagnostics.capacity() });
 }
 
+/// Whether the call matched as `callee` reaches its resource: always, unless it only names one, as
+/// Kotlin's `File("a.txt")` does until a method such as `readText` opens it.
+fn opens(self: *File, ctx: Context, callee: []const u8) bool {
+    if (callee.len == 0) assert.panic("{s}: asked whether the call {f} opens a resource without its matched table entry; pass what calleeIn() returned", .{ self.work.facts.path, ctx.node.where() });
+    if (!contains(self.tables.unopened_calls, callee)) return true;
+    const member = ctx.node.parent() orelse return false;
+    const start = ts.ts_node_end_byte(ctx.node);
+    const end = ts.ts_node_end_byte(member);
+    if (end < start) assert.panic("{s}: the call {f} ends after its parent {f}; a parent covers its children", .{ self.work.facts.path, ctx.node.where(), member.where() });
+    const method = std.mem.trim(u8, self.source[start..end], " \t\r\n?!.");
+    return method.len > 0 and contains(self.tables.opening_methods, method);
+}
+
 /// The file system call `ctx` makes, unless it works under the test's own temporary directory.
 fn filesystemCall(self: *File, ctx: Context, name: []const u8) !?[]const u8 {
     if (name.len == 0) assert.panic("{s}: looking up the file system call {f} by an empty name; call filesystemCall() only for a call with @call.name captured", .{ self.work.facts.path, ctx.node.where() });
     const t = self.tables;
-    const matched = self.calleeIn(ctx, name, t.filesystem_calls) orelse
+    const matched = test_layers.realCall(self, ctx, .{ .name = name, .table = t.filesystem_calls }) orelse
         (if (ctx.receiver != null and contains(t.filesystem_methods, name)) name else null) orelse return null;
-    if (underTemp(self, ctx)) return null;
+    if (!opens(self, ctx, matched)) return null;
+    if (underTemp(self, ctx, name) or (readsDirectFixture(self, ctx, matched) or readsFixtureCwd(self, ctx.node))) return null;
     if (matched.len == 0) assert.panic("{s}: the file system call {f} matched an empty table entry; remove the empty entry from filesystem_calls in languages/tables.zon", .{ self.work.facts.path, ctx.node.where() });
     return matched;
 }
 
-/// Whether the call's receiver or first argument names one of the test's temporary directories,
+/// Recognises only read-only calls with no options that could change the open mode.
+fn readsDirectFixture(self: *File, ctx: Context, callee: []const u8) bool {
+    if (ctx.family != .call) assert.panic("a fixture read got a {t} context; check calls only", .{ctx.family});
+    if (callee.len == 0) assert.panic("fixture read needs the matched file system API name", .{});
+    const path = ctx.arguments[0] orelse return false;
+    const tables = self.tables;
+    if (contains(tables.fixture_reads, callee)) {
+        return ctx.argument_count == 1 and fixtureArgument(path.text(self.source), tables.fixture_path_wrapper);
+    }
+    const default_read = contains(tables.fixture_default_read, callee);
+    if (!default_read and !contains(tables.fixture_explicit_read, callee)) return false;
+    return fixtureReadMode(self, ctx, default_read) and isFixtureReadPath(path.text(self.source));
+}
+
+fn fixtureReadMode(self: *File, ctx: Context, default_read: bool) bool {
+    if (ctx.family != .call) assert.panic("the read mode belongs to a call, not a {t}", .{ctx.family});
+    if (ctx.argument_count == 0) assert.panic("a fixture read needs at least its path", .{});
+    if (ctx.argument_count == 1) return default_read;
+    if (ctx.argument_count != 2) return false;
+    const mode = (ctx.arguments[1] orelse return false).text(self.source);
+    return contains(&.{ "\"r\"", "\"rb\"", "'r'", "'rb'" }, mode);
+}
+
+fn fixtureArgument(argument: []const u8, wrapper: []const u8) bool {
+    if (argument.len > max_name_text_bytes) return false;
+    if (wrapper.len == 0) return isFixtureReadPath(argument);
+    if (wrapper[wrapper.len - 1] != '(') assert.panic("fixture path wrapper '{s}' must end with its opening parenthesis", .{wrapper});
+    if (std.mem.indexOfScalar(u8, wrapper, ')') != null) assert.panic("fixture path wrapper '{s}' contains a closing parenthesis before its argument", .{wrapper});
+    if (argument.len <= wrapper.len + 1 or argument[argument.len - 1] != ')') return false;
+    if (!std.mem.startsWith(u8, argument, wrapper)) return false;
+    return isFixtureReadPath(std.mem.trim(u8, argument[wrapper.len .. argument.len - 1], " \t"));
+}
+
+/// Only a directly chained read can excuse the current-directory handle, and only when
+/// the read names a literal path under a conventional test-data directory.
+fn readsFixtureCwd(self: *File, directory: ts.Node) bool {
+    if (!self.index.marks(directory, self.checker.compiled.id("test.fixture_directory"))) return false;
+    const field = directory.parent() orelse return false;
+    const call = field.parent() orelse return false;
+    const args = ts.ts_node_named_child(call, 1);
+    if (ts.ts_node_is_null(args)) return false;
+    const path = ts.ts_node_named_child(args, 1);
+    if (ts.ts_node_is_null(path)) return false;
+    if (ts.ts_node_start_byte(path) < ts.ts_node_end_byte(directory)) assert.panic("fixture path {f} is before its directory call {f}; use the argument of the outer read", .{ path.where(), directory.where() });
+    if (ts.ts_node_end_byte(path) > ts.ts_node_end_byte(call)) assert.panic("fixture path {f} goes past its call {f}; use the argument of the outer read", .{ path.where(), call.where() });
+    return self.index.marks(path, self.checker.compiled.id("test.fixture_path")) and isFixtureReadPath(path.text(self.source));
+}
+
+/// A literal path below a test-data directory, without escapes or parent traversal.
+fn isFixtureReadPath(quoted: []const u8) bool {
+    if (quoted.len > max_name_text_bytes) return false;
+    const raw = test_process.literalFixturePath(quoted) orelse return false;
+    if (raw.len >= quoted.len) assert.panic("fixture read path {s} retained its source quotes", .{raw});
+    const name = if (std.mem.startsWith(u8, raw, "./")) raw[2..] else raw;
+    if (name.len == 0) assert.panic("fixture read path {s} has no directory component", .{raw});
+    return insideFixtureDirectory(name);
+}
+
+fn insideFixtureDirectory(name: []const u8) bool {
+    if (name.len == 0) assert.panic("cannot compare an empty fixture path to a fixture directory", .{});
+    if (name[0] == '/') assert.panic("fixture path '{s}' is absolute; check its components first", .{name});
+    for ([_][]const u8{ "tests/golden", "tests/fixtures", "testdata", "fixtures", "golden" }) |root| {
+        if (std.mem.eql(u8, name, root)) return true;
+        if (name.len > root.len and name[root.len] == '/' and std.mem.startsWith(u8, name, root)) return true;
+    }
+    return false;
+}
+
+/// Whether the call's receiver or path argument names one of the test's temporary directories,
 /// as in `(tmp_path / "out.txt").write_text(...)` or `os.WriteFile(filepath.Join(dir, "x"), ...)`.
-fn underTemp(self: *File, ctx: Context) bool {
+/// The path is the first argument, or the second for a call in filesystem_path_second_calls.
+fn underTemp(self: *File, ctx: Context, name: []const u8) bool {
     if (ctx.family != .call) assert.panic("{s}: looking for a temporary directory in {f}, which is a {t}, not a call; call underTemp() only from filesystemCall(), with a call context", .{ self.work.facts.path, ctx.node.where(), ctx.family });
     const roots = self.tables.temp_roots;
     if (roots.len > 16) assert.panic("{s} lists {d} temporary directory names in languages/tables.zon; more than 16 means the table is wrong", .{ self.tables.ecosystem, roots.len });
-    const function = test_quality.enclosingTest(self) orelse self.enclosingFunction();
+    const function = self.enclosingTest() orelse self.enclosingFunction();
     const body = if (function) |f| f.span.text(self.source) else "";
-    for ([_]?ts.Node{ ctx.receiver, ctx.arguments[0] }) |part| {
+    const path = if (self.calleeIn(ctx, name, self.tables.filesystem_path_second_calls) != null) ctx.arguments[1] else ctx.arguments[0];
+    for ([_]?ts.Node{ ctx.receiver, path }) |part| {
         const node = part orelse continue;
         if (namesTemp(roots, body, node.text(self.source), 3)) return true;
     }
@@ -82,7 +171,7 @@ fn underTemp(self: *File, ctx: Context) bool {
 /// assigns from one, as `path` is after `path = tmp_path / "file.txt"`, following up to `hops`
 /// such assignments.
 fn namesTemp(roots: []const []const u8, body: []const u8, text: []const u8, hops: u32) bool {
-    if (hops > 3) assert.panic("following {d} assignments to find a temporary directory; underTemp() starts at 3", .{hops});
+    if (hops > max_temp_hops) assert.panic("following {d} assignments to find a temporary directory; underTemp() starts at 3", .{hops});
     var current = text;
     for (0..hops + 1) |_| {
         for (roots) |root| if (scope.containsWord(current, root)) return true;
@@ -94,11 +183,11 @@ fn namesTemp(roots: []const []const u8, body: []const u8, text: []const u8, hops
 
 /// The name an expression starts from: `folder` in `folder / "file.txt"` or `(folder).parent`.
 fn leadingName(text: []const u8) []const u8 {
-    if (text.len > 1 << 20) assert.panic("reading the leading name of a {d}-byte expression; expressions come from one function", .{text.len});
+    if (text.len > max_name_text_bytes) assert.panic("reading the leading name of a {d}-byte expression; expressions come from one function", .{text.len});
     const trimmed = std.mem.trimStart(u8, text, " \t(");
     var end: usize = 0;
     while (end < trimmed.len and (std.ascii.isAlphanumeric(trimmed[end]) or trimmed[end] == '_')) end += 1;
-    if (end > trimmed.len) assert.panic("the name at the start of '{s}' ran past it", .{text});
+    if (end > trimmed.len) assert.panic("the name at the start of '{s}' ran past it; stop leadingName() at the end of the text", .{text});
     return trimmed[0..end];
 }
 

@@ -7,7 +7,6 @@ const ts = @import("ts.zig");
 const scope = @import("scope.zig");
 const captures = @import("captures.zig");
 const rules = @import("rules.zig");
-const memory = @import("memory.zig");
 const check = @import("check.zig");
 const File = check.File;
 const Context = check.Context;
@@ -16,14 +15,13 @@ const sameText = check.sameText;
 const Call = check.Call;
 const Assertion = check.Assertion;
 const Note = check.Note;
-const suppress = @import("suppress.zig");
 
 pub fn restatedType(self: *File, function: *Context, node: ts.Node, condition: ts.Node) !void {
     if (function.family != .function) assert.panic("{s}: checking restated types against the {t} {f}, which is not a function; call restatedType() only with the enclosing function's context", .{ self.work.facts.path, function.family, function.node.where() });
     if (ts.ts_node_start_byte(condition) < ts.ts_node_start_byte(node)) assert.panic("{s}: the condition {f} starts before its assertion {f}; capture @assertion.condition inside @assertion.outer in the language's zanity.scm", .{ self.work.facts.path, condition.where(), node.where() });
-    const call = typeCheck(self, condition) orelse return;
-    const subject = call.arguments[0].?.text(self.source);
-    const type_text = call.arguments[1].?.text(self.source);
+    const tested = typeTest(self, condition) orelse return;
+    const subject = tested.subject.text(self.source);
+    const type_text = tested.type.text(self.source);
     const params = self.s.signature.items()[function.parameter_start..][0..function.parameter_count];
     for (params) |p| {
         if (!std.mem.eql(u8, p.name.text(self.source), subject)) continue;
@@ -72,6 +70,20 @@ pub fn callFor(self: *File, node: ts.Node) ?Call {
     return null;
 }
 
+/// A test of what type a value has: a call such as Python's `isinstance(x, str)`, or syntax such
+/// as JavaScript's `typeof x === "string"`, by what it tests, the type, and how to name it.
+pub const TypeTest = struct { subject: ts.Node, type: ts.Node, shown: []const u8 };
+
+pub fn typeTest(self: *File, node: ts.Node) ?TypeTest {
+    if (ts.ts_node_end_byte(node) > self.source.len) assert.panic("{s}: {f} ends past the {d}-byte file; pass a node from the tree parsed from this file", .{ self.work.facts.path, node.where(), self.source.len });
+    if (typeCheck(self, node)) |call| return .{ .subject = call.arguments[0].?, .type = call.arguments[1].?, .shown = call.name.?.text(self.source) };
+    if (!self.index.marks(node, self.v.typecheck_outer)) return null;
+    const subject = self.index.within(node, self.v.typecheck_subject) orelse return null;
+    const tested = self.index.within(node, self.v.typecheck_type) orelse return null;
+    if (ts.ts_node_end_byte(tested) > ts.ts_node_end_byte(node)) assert.panic("{s}: the tested type {f} ends after its test {f}; capture @typecheck.type inside @typecheck.outer", .{ self.work.facts.path, tested.where(), node.where() });
+    return .{ .subject = subject, .type = tested, .shown = node.text(self.source) };
+}
+
 pub fn typeCheck(self: *File, node: ts.Node) ?Call {
     const call = callFor(self, node) orelse return null;
     const name = call.name orelse return null;
@@ -92,6 +104,88 @@ pub fn plainCall(self: *File, node: ts.Node, table: []const []const u8) ?[]const
     return if (contains(table, text)) text else null;
 }
 
+/// Builtin and syntactic string conversions have a type guarantee, not a truthiness
+/// guarantee: a successful conversion may return the empty string.
+fn yieldsString(self: *File, node: ts.Node) bool {
+    if (ts.ts_node_is_null(node)) assert.panic("{s}: checking a missing conversion expression", .{self.work.facts.path});
+    if (ts.ts_node_end_byte(node) > self.source.len) assert.panic("{s}: conversion {f} ends outside the file", .{ self.work.facts.path, node.where() });
+    if (!self.index.marks(node, self.v.conversion_string)) return false;
+    if (childWith(self, node, self.v.conversion_callee) == null) return true;
+    // Escaped identifiers can give String a different spelling that bypasses the name query.
+    if (std.mem.indexOf(u8, self.source, "\\u") != null) return false;
+    const unresolved = self.v.conversion_unresolved orelse return false;
+    for (self.index.triples) |t| {
+        if (t.id != unresolved) continue;
+        if (!self.index.marks(t.node, self.v.conversion_callee)) return false;
+    }
+    return true;
+}
+
+fn intrinsicLengthOf(self: *File, receiver: ts.Node) bool {
+    if (ts.ts_node_is_null(receiver)) assert.panic("{s}: looking for the length of a missing receiver", .{self.work.facts.path});
+    if (ts.ts_node_end_byte(receiver) > self.source.len) assert.panic("{s}: length receiver {f} ends outside the file", .{ self.work.facts.path, receiver.where() });
+    return self.index.marks(receiver, self.v.length_source) or yieldsString(self, receiver);
+}
+
+fn lengthReceiver(self: *File, node: ts.Node) ?ts.Node {
+    if (!self.index.marks(node, self.v.length_read)) return null;
+    const receiver = childWith(self, node, self.v.length_receiver) orelse return null;
+    if (ts.ts_node_start_byte(receiver) < ts.ts_node_start_byte(node)) assert.panic("{s}: receiver {f} starts before its length read {f}", .{ self.work.facts.path, receiver.where(), node.where() });
+    if (ts.ts_node_end_byte(receiver) >= ts.ts_node_end_byte(node)) assert.panic("{s}: receiver {f} reaches the end of its length read {f}", .{ self.work.facts.path, receiver.where(), node.where() });
+    return receiver;
+}
+
+fn assertedLength(self: *File, condition: ts.Node) ?ts.Node {
+    if (ts.ts_node_is_null(condition)) assert.panic("{s}: checking a missing length assertion", .{self.work.facts.path});
+    if (ts.ts_node_end_byte(condition) > self.source.len) assert.panic("{s}: length assertion {f} ends outside the file", .{ self.work.facts.path, condition.where() });
+    if (!self.index.marks(condition, self.v.compare_non_negative)) return null;
+    return childWith(self, condition, self.v.compare_subject);
+}
+
+fn assertedString(self: *File, condition: ts.Node) ?ts.Node {
+    if (ts.ts_node_is_null(condition)) assert.panic("{s}: checking a missing type assertion", .{self.work.facts.path});
+    if (ts.ts_node_end_byte(condition) > self.source.len) assert.panic("{s}: type assertion {f} ends outside the file", .{ self.work.facts.path, condition.where() });
+    if (!self.index.marks(condition, self.v.typecheck_typeof)) return null;
+    const probe = childWith(self, condition, self.v.typecheck_probe) orelse return null;
+    return childWith(self, probe, self.v.typecheck_subject);
+}
+
+fn reportIntrinsic(self: *File, here: Assertion, rule: []const u8, message: []const u8) !void {
+    if (rule.len == 0) assert.panic("{s}: reporting an unnamed intrinsic assertion rule", .{self.work.facts.path});
+    if (message.len == 0) assert.panic("{s}: reporting '{s}' without explaining its guarantee", .{ self.work.facts.path, rule });
+    try weak(self, here.function, .{ .node = here.node, .rule = rule, .message = message });
+}
+
+/// Redundant checks of the expression itself, before considering a prior assignment.
+pub fn intrinsicAssertions(self: *File, here: Assertion) !void {
+    if (ts.ts_node_start_byte(here.condition) < ts.ts_node_start_byte(here.node)) assert.panic("{s}: condition {f} starts before its assertion {f}", .{ self.work.facts.path, here.condition.where(), here.node.where() });
+    if (ts.ts_node_end_byte(here.condition) > ts.ts_node_end_byte(here.node)) assert.panic("{s}: condition {f} ends after its assertion {f}", .{ self.work.facts.path, here.condition.where(), here.node.where() });
+    if (self.checker.enabled.enabled("conversion-assertion")) if (assertedString(self, here.condition)) |subject| {
+        if (yieldsString(self, subject)) try reportIntrinsic(self, here, "conversion-assertion", "This conversion already guarantees a string, so the type assertion can't catch a bug.");
+    };
+    if (self.checker.enabled.enabled("guaranteed-length")) if (assertedLength(self, here.condition)) |subject| {
+        if (lengthReceiver(self, subject)) |receiver| {
+            if (intrinsicLengthOf(self, receiver)) try reportIntrinsic(self, here, "guaranteed-length", "The length of this array or string can't be negative.");
+        }
+    };
+}
+
+fn assignedIntrinsic(self: *File, here: Assertion, target: []const u8, rhs: ts.Node) !void {
+    if (target.len == 0) assert.panic("{s}: checking an intrinsic guarantee for an empty assignment target", .{self.work.facts.path});
+    if (ts.ts_node_end_byte(rhs) > ts.ts_node_start_byte(here.node)) assert.panic("{s}: assignment {f} extends into assertion {f}", .{ self.work.facts.path, rhs.where(), here.node.where() });
+    if (self.checker.enabled.enabled("conversion-assertion")) if (assertedString(self, here.condition)) |subject| {
+        if (isPath(self, subject, target) and yieldsString(self, rhs)) try reportIntrinsic(self, here, "conversion-assertion", "The assigned conversion already guarantees a string, so the type assertion can't catch a bug.");
+    };
+    if (self.checker.enabled.enabled("guaranteed-length")) if (assertedLength(self, here.condition)) |subject| {
+        if (isPath(self, subject, target)) {
+            const receiver = lengthReceiver(self, rhs) orelse return;
+            if (intrinsicLengthOf(self, receiver)) try reportIntrinsic(self, here, "guaranteed-length", "The assigned length of this array or string can't be negative.");
+        } else if (lengthReceiver(self, subject)) |receiver| {
+            if (isPath(self, receiver, target) and intrinsicLengthOf(self, rhs)) try reportIntrinsic(self, here, "guaranteed-length", "The length of the array or string just assigned here can't be negative.");
+        }
+    };
+}
+
 pub fn afterAssignment(self: *File, here: Assertion, lhs: ts.Node, rhs: ts.Node) !void {
     const function = here.function;
     const node = here.node;
@@ -99,6 +193,7 @@ pub fn afterAssignment(self: *File, here: Assertion, lhs: ts.Node, rhs: ts.Node)
     if (ts.ts_node_end_byte(rhs) > ts.ts_node_start_byte(node)) assert.panic("{s}: the assignment value {f} ends after the assertion {f} that follows it; pass nodes from the tree parsed from this file, since tree-sitter nests a node inside its parent", .{ self.work.facts.path, rhs.where(), node.where() });
     if (ts.ts_node_end_byte(lhs) > ts.ts_node_start_byte(rhs)) assert.panic("{s}: @assignment.lhs {f} overlaps @assignment.rhs {f}; the query captured the wrong nodes", .{ self.work.facts.path, lhs.where(), rhs.where() });
     const target = lhs.text(self.source);
+    if (self.index.marks(lhs, self.v.value_binding)) try assignedIntrinsic(self, here, target, rhs);
     if (isLiteral(self, rhs) and alwaysHolds(self, condition, target, rhs)) {
         try weak(self, function, .{ .node = node, .rule = "constant-assertion", .message = try self.say("This assertion can never fail: '{s}' was just set to a constant.", .{target}) });
     }
@@ -120,11 +215,12 @@ pub fn afterAssertion(self: *File, here: Assertion, previous: ts.Node, previous_
     if (ts.ts_node_start_byte(previous_condition) < ts.ts_node_start_byte(previous)) assert.panic("{s}: the condition {f} starts before its assertion {f}; capture @assertion.condition inside @assertion.outer in the language's zanity.scm", .{ self.work.facts.path, previous_condition.where(), previous.where() });
     if (!self.index.marks(previous_condition, self.v.compare_not_null)) return;
     const subject = childWith(self, previous_condition, self.v.compare_subject) orelse return;
-    const call = typeCheck(self, condition) orelse return;
-    if (!sameText(call.arguments[0].?.text(self.source), subject.text(self.source))) return;
-    const null_name = if (self.tables.null_types.len > 0) self.tables.null_types[0] else "missing";
+    const tested = typeTest(self, condition) orelse return;
+    if (!sameText(tested.subject.text(self.source), subject.text(self.source))) return;
+    if (contains(self.tables.null_admitting_types, tested.type.text(self.source))) return;
+    const null_name = absentValue(self, previous_condition, subject);
     const before = self.s.diagnostics.len;
-    try weak(self, function, .{ .node = previous, .rule = "redundant-null-check", .message = try self.say("Checking that '{s}' is not {s} is redundant: the {s} on the next line already rules it out.", .{ subject.text(self.source), null_name, call.name.?.text(self.source) }) });
+    try weak(self, function, .{ .node = previous, .rule = "redundant-null-check", .message = try self.say("Checking that '{s}' is not {s} is redundant: the {s} on the next line already rules it out.", .{ subject.text(self.source), null_name, tested.shown }) });
     if (self.s.diagnostics.len == before) return;
     const finding = self.s.diagnostics.last() orelse unreachable;
     if (!std.mem.eql(u8, finding.rule, "redundant-null-check")) assert.panic("{s}: the finding just reported for {f} is {s}, not redundant-null-check; weak() must report the rule it is given", .{ self.work.facts.path, previous.where(), finding.rule });
@@ -132,6 +228,20 @@ pub fn afterAssertion(self: *File, here: Assertion, previous: ts.Node, previous_
     finding.fix = try self.say("Delete line {d}, `{s}`.", .{ ts.ts_node_start_point(previous).row + 1, previous.text(self.source) });
     finding.edit = .{ .start = line.start, .end = line.end + 1, .replacement = "" };
     if (line.end >= self.source.len or self.source[line.end] != '\n') assert.panic("{s}: the line of {f} ends at byte {d}, which is not a newline; lineAlone() returns the newline that ends the line", .{ self.work.facts.path, previous.where(), line.end });
+}
+
+/// What a null check compares its subject against, as written: `undefined` in `x !== undefined`,
+/// `None` in `x is not None`; the language's null name when the comparison holds no other operand.
+fn absentValue(self: *File, comparison: ts.Node, subject: ts.Node) []const u8 {
+    if (ts.ts_node_start_byte(subject) < ts.ts_node_start_byte(comparison)) assert.panic("{s}: the subject {f} starts before its comparison {f}; capture @compare.subject inside the comparison", .{ self.work.facts.path, subject.where(), comparison.where() });
+    const fallback = if (self.tables.null_types.len > 0) self.tables.null_types[0] else "missing";
+    const count = ts.ts_node_named_child_count(comparison);
+    if (count < 2) return fallback;
+    const last = ts.ts_node_named_child(comparison, @intCast(count - 1));
+    if (last.eql(subject)) return fallback;
+    const shown = last.text(self.source);
+    if (shown.len == 0) assert.panic("{s}: the compared value {f} has no text; tree-sitter gives every named node its source", .{ self.work.facts.path, last.where() });
+    return shown;
 }
 
 pub fn isPath(self: *File, node: ts.Node, target: []const u8) bool {
@@ -195,8 +305,8 @@ pub fn weak(self: *File, function: *Context, finding: Note) !void {
     try self.s.weak.add(.{ .owner = function.serial, .line = line });
 }
 
-/// Points at what is worth asserting in this function, its inputs and its
-/// result, rather than asking for any assertion that makes up the count.
+/// The fix for a function with too few assertions: what is worth asserting in it, its inputs and
+/// its result, rather than any assertion that makes up the count.
 pub fn assertionFix(self: *File, ctx: Context, name: []const u8) ![]const u8 {
     if (ctx.family != .function) assert.panic("{s}: advising assertions for {f}, which is a {t}, not a function; call assertionFix() only from closeFunction()", .{ self.work.facts.path, ctx.node.where(), ctx.family });
     const params = self.s.signature.items()[ctx.parameter_start..][0..ctx.parameter_count];
@@ -222,6 +332,40 @@ pub fn assertionFix(self: *File, ctx: Context, name: []const u8) ![]const u8 {
     if (fix.len <= name.len) assert.panic("{s}: the assertion advice for '{s}' came out as '{s}', shorter than the name; assertionFix() must write the advice around the name, so check its format calls", .{ self.work.facts.path, name, fix });
     if (!std.mem.endsWith(u8, fix, ".")) assert.panic("{s}: the assertion advice for '{s}' does not end with a full stop: '{s}'; end the advice in assertionFix() with a full stop", .{ self.work.facts.path, name, fix });
     return fix;
+}
+
+/// The fix for a test that checks nothing that can fail: what to check, and how many of its
+/// checks can't fail. `ctx` is the test's function, which owns its weak assertions.
+pub fn checkFix(self: *File, ctx: Context, name: []const u8) ![]const u8 {
+    if (ctx.family != .function) assert.panic("{s}: advising checks for {f}, which is a {t}, not a function; pass the test's function context", .{ self.work.facts.path, ctx.node.where(), ctx.family });
+    const start = self.work.text.used;
+    _ = try self.work.text.format("Check the result, effect or error that '{s}' expects of the code it calls", .{name});
+    const discounted = weakLines(self, ctx);
+    if (discounted > 0) _ = try self.work.text.format("; {d} of its checks can't fail, so they don't count", .{discounted});
+    _ = try self.work.text.copy(".");
+    const fix = self.work.text.buffer[start..self.work.text.used];
+    if (fix.len <= name.len) assert.panic("{s}: the check advice for '{s}' came out as '{s}', shorter than the name; checkFix() must write the advice around the name, so check its format calls", .{ self.work.facts.path, name, fix });
+    return fix;
+}
+
+/// A function or test with fewer assertions or checks than its minimum, once weak ones are
+/// counted out.
+pub fn checkAssertionDensity(self: *File, ctx: Context, function: Context, name_node: ts.Node) !void {
+    const name = name_node.text(self.source);
+    if (ctx.family != .function and ctx.family != .@"test") assert.panic("{s}: counting the assertions of {f}, which is a {t}, not a function or test; call checkAssertionDensity() only from closeFunction() or closeTest()", .{ self.work.facts.path, ctx.node.where(), ctx.family });
+    if (!function.node.eql(ctx.node)) assert.panic("{s}: counting the assertions of {f} against the weak assertions of {f}; pass the function on the same node", .{ self.work.facts.path, ctx.node.where(), function.node.where() });
+    if (ctx.family == .function and self.index.marks(ctx.node, self.v.test_outer)) return;
+    if (!ctx.is_test and self.inTestFile()) return;
+    const counted = if (ctx.is_test) ctx.checks else ctx.asserts;
+    const meaningful = counted -| weakLines(self, function);
+    const minimum: u32 = if (ctx.is_test) rules.min_checks_per_test else rules.min_asserts_per_function;
+    if (meaningful >= minimum) return;
+    const message = if (ctx.is_test)
+        try self.say("'{s}' makes no check that can catch a bug; a test needs at least {d}.", .{ name, minimum })
+    else
+        try self.say("'{s}' has {d} {s} that can catch a bug; it needs at least {d}.", .{ name, meaningful, if (meaningful == 1) "assertion" else "assertions", minimum });
+    if (!try self.report(name_node, "assertion-density", message)) return;
+    self.s.diagnostics.last().?.fix = if (ctx.is_test) try checkFix(self, function, name) else try assertionFix(self, function, name);
 }
 
 pub fn weakLines(self: *File, ctx: Context) u32 {

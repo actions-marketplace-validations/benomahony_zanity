@@ -8,12 +8,16 @@ const rules = @import("rules.zig");
 const config_module = @import("config.zig");
 const naming = @import("naming.zig");
 const facts_module = @import("facts.zig");
+const rename = @import("rename.zig");
+const term_types = @import("term_types.zig");
+const term_docs = @import("term_docs.zig");
+/// The longest words compared for similarity.
+const max_similar_length = 64;
 const Config = config_module.Config;
 const Anchor = config_module.Anchor;
-const Term = config_module.Term;
+const VocabularyWord = config_module.VocabularyWord;
 const Facts = facts_module.Facts;
 const Finding = facts_module.Finding;
-const Definition = facts_module.Definition;
 
 /// Words in a name the vocabulary checks look at; longer names are checked by their first ones.
 const max_words = 16;
@@ -34,24 +38,81 @@ pub fn assignScopes(anchor: Anchor, facts: *Facts) void {
     if (facts.definitions.len > facts.definitions.capacity()) assert.panic("{d} definitions in room for {d}; Bounded.add() refuses more", .{ facts.definitions.len, facts.definitions.capacity() });
 }
 
-/// What the vocabulary checks report into.
-const Run = struct { anchor: Anchor, text: *memory.Text, enabled: rules.Set, findings: *memory.Bounded(Finding) };
+/// The project the vocabulary checks read and what they report into: findings, and the edit of
+/// each use of a name `--fix` renames, read from the checked files through `reading`.
+pub const Run = struct {
+    anchor: Anchor,
+    text: *memory.Text,
+    enabled: rules.RuleSet,
+    findings: *memory.Bounded(Finding),
+    reading: rename.Reading,
+    renames: *memory.Bounded(Finding),
+    pending: ?*rename.RequestedRenames = null,
+};
 
-pub fn checkVocabulary(anchor: Anchor, facts: *Facts, enabled: rules.Set, findings: *memory.Bounded(Finding)) error{LimitExceeded}!void {
-    const settings = anchor.config;
+/// Checks the project's names against its vocabulary: conflicts within the vocabulary itself,
+/// names that use a banned word or an alias, functions named for a word without its types, and
+/// tests outside their domain. `files` are every
+/// source file checked, sorted, for their module and package names.
+pub fn checkVocabulary(asked: Run, facts: *Facts, files: []const []const u8) error{LimitExceeded}!void {
+    var pending: rename.RequestedRenames = .{};
+    var run = asked;
+    run.pending = &pending;
+    const settings: *const Config = run.anchor.config;
+    const enabled = run.enabled;
+    const findings = run.findings;
     if (settings.dir.len == 0) return;
     if (enabled.len == 0) assert.panic("vocabulary checks ran with no rules enabled; runCheck always enables at least one", .{});
     const before = findings.len;
-    const run: Run = .{ .anchor = anchor, .text = facts.text, .enabled = enabled, .findings = findings };
     if (enabled.enabled("vocabulary-conflict")) try conflicts(run);
-    if (settings.terms_len > 0) for (facts.definitions.items()) |d| try checkName(run, d);
+    if (settings.terms_len > 0) {
+        for (facts.definitions.items()) |d| try checkName(run, .{ .name = d.name, .path = d.path, .line = d.line, .column = d.column, .scope = d.scope });
+        try checkPaths(run, files);
+        if (pending.len > 0) try renameEverywhere(run, &pending, files);
+    }
     if (enabled.enabled("misplaced-test") and settings.scopes_len > 0) try misplacedTests(facts, findings);
+    if (enabled.enabled("term-without-type") and settings.term_types_len > 0) try term_types.termWithoutType(facts, .{ .types = settings.termTypes(), .text = run.text, .findings = findings });
+    if (enabled.enabled("term-doc-mismatch") and settings.term_types_len > 0) try term_docs.termDocMismatch(facts.definitions.items(), .{ .types = settings.termTypes(), .descriptions = settings.termDescriptions(), .text = run.text, .findings = findings });
     if (findings.len < before) assert.panic("vocabulary checks dropped findings from {d} to {d}; they may only add", .{ before, findings.len });
+}
+
+/// A name the vocabulary checks read: a definition's, or a module's or package's, which a reader
+/// meets in every import and which only a rename of the file or directory changes.
+const Named = struct {
+    name: []const u8,
+    path: []const u8,
+    line: u32 = 0,
+    column: u32 = 0,
+    scope: []const u8 = "",
+    kind: enum { definition, module, package } = .definition,
+};
+
+/// Checks each file's module name, and each directory's package name once, on the first file in
+/// it; `files` is sorted, so a directory's files are next to each other.
+fn checkPaths(run: Run, files: []const []const u8) error{LimitExceeded}!void {
+    const settings = run.anchor.config;
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    var previous: []const u8 = "";
+    for (files, 0..) |path, i| {
+        if (i > 0 and !std.mem.lessThan(u8, files[i - 1], path)) assert.panic("'{s}' comes after '{s}'; sort the files, so a directory's files are next to each other", .{ path, files[i - 1] });
+        const relative = run.anchor.relative(path, &buffers[i % 2]);
+        if (relative.len == 0) continue;
+        const scope = if (settings.scopeOf(relative)) |s| settings.domainsAndContexts()[s].name else "";
+        var end: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, relative, end, '/')) |slash| : (end = slash + 1) {
+            const shared = previous.len > slash and std.mem.eql(u8, previous[0 .. slash + 1], relative[0 .. slash + 1]);
+            if (!shared) try checkName(run, .{ .name = relative[end..slash], .path = path, .scope = scope, .kind = .package });
+        }
+        const stem = std.fs.path.stem(relative[end..]);
+        if (stem.len > 0) try checkName(run, .{ .name = stem, .path = path, .scope = scope, .kind = .module });
+        if (end > relative.len) assert.panic("'{s}' was split past its end at {d}", .{ relative, end });
+        previous = relative;
+    }
 }
 
 /// How strongly `term` applies to the definition: 0 when it doesn't, 1 for the whole project,
 /// 2 for its domain and 3 for its context, so the most specific word wins.
-fn reach(settings: *const Config, term: Term, scope: []const u8) u8 {
+fn reach(settings: *const Config, term: VocabularyWord, scope: []const u8) u8 {
     if (term.word.len == 0) assert.panic("weighing an empty vocabulary word; TomlReader must reject an empty term, so check where it adds terms", .{});
     if (term.scope == 0) return 1;
     if (term.scope > settings.scopes_len) assert.panic("a term belongs to scope {d} of {d}; the reader numbers scopes from 1", .{ term.scope, settings.scopes_len });
@@ -60,39 +121,86 @@ fn reach(settings: *const Config, term: Term, scope: []const u8) u8 {
     return if (owner.context) 3 else 2;
 }
 
-/// Reports each banned word in the definition's name, and each alias with the canonical word.
-fn checkName(run: Run, d: Definition) error{LimitExceeded}!void {
-    const anchor = run.anchor;
-    const text = run.text;
-    const enabled = run.enabled;
+/// Reports each banned word in the name, and each alias with the canonical word.
+fn checkName(run: Run, d: Named) error{LimitExceeded}!void {
     const findings = run.findings;
     const before = findings.len;
     if (d.name.len == 0) assert.panic("{s}:{d}: a definition has no name; the @name capture matched an empty node", .{ d.path, d.line + 1 });
-    const terms = anchor.config.vocabulary();
     var words: naming.Words = .{ .text = d.name };
     for (0..max_words) |_| {
         const word = words.next() orelse break;
-        var best: ?Term = null;
-        var best_reach: u8 = 0;
-        for (terms) |t| {
-            if (!std.ascii.eqlIgnoreCase(t.word, word)) continue;
-            const r = reach(anchor.config, t, d.scope);
-            if (r > best_reach) {
-                best = t;
-                best_reach = r;
-            }
+        if (strongest(run.anchor.config, word, d.scope)) |term| try reportTerm(run, d, word, term);
+    }
+    if (findings.len - before > max_words) assert.panic("'{s}' got {d} vocabulary findings; each of its {d} words gives at most one", .{ d.name, findings.len - before, max_words });
+}
+
+/// The vocabulary term for `word` that applies most specifically in `scope`, if any does.
+fn strongest(settings: *const Config, word: []const u8, scope: []const u8) ?VocabularyWord {
+    if (word.len == 0) assert.panic("looking up an empty word; fix naming.Words to skip empty tokens", .{});
+    var best: ?VocabularyWord = null;
+    var best_reach: u8 = 0;
+    for (settings.vocabulary()) |t| {
+        if (!std.ascii.eqlIgnoreCase(t.word, word)) continue;
+        const r = reach(settings, t, scope);
+        if (r > best_reach) {
+            best = t;
+            best_reach = r;
         }
-        const term = best orelse continue;
-        if (term.canonical.len == 0) {
-            const where = if (term.scope == 0) "" else anchor.config.scopes[term.scope - 1].name;
-            if (enabled.enabled("forbidden-term")) try findings.add(.{ .path = d.path, .line = d.line, .column = d.column, .rule = "forbidden-term", .message = try text.format("'{s}' uses '{s}', a word zanity.toml bans{s}{s}, so the name says less than it should.", .{ d.name, word, if (where.len > 0) " in " else "", where }) });
+    }
+    if (best != null and best_reach == 0) assert.panic("'{s}' matched a term that doesn't reach scope '{s}'; fix strongest() to keep only positive reach", .{ word, scope });
+    return best;
+}
+
+/// Reports `word` in the name as banned, or as an alias of the term's canonical word.
+fn reportTerm(run: Run, d: Named, word: []const u8, term: VocabularyWord) error{LimitExceeded}!void {
+    const text = run.text;
+    if (!std.ascii.eqlIgnoreCase(term.word, word)) assert.panic("reporting '{s}' in '{s}' under the term for '{s}'; strongest() matches by word", .{ word, d.name, term.word });
+    if (@intFromPtr(word.ptr) < @intFromPtr(d.name.ptr)) assert.panic("the word '{s}' is not inside '{s}'; pass a slice of the name from Words", .{ word, d.name });
+    const what = switch (d.kind) {
+        .definition => "",
+        .module => "The module ",
+        .package => "The package ",
+    };
+    if (term.canonical.len == 0) {
+        const settings = run.anchor.config;
+        const where = if (term.scope == 0) "" else settings.scopes[term.scope - 1].name;
+        if (run.enabled.enabled("forbidden-term")) try run.findings.add(.{ .path = d.path, .line = d.line, .column = d.column, .rule = "forbidden-term", .message = try text.format("{s}'{s}' uses '{s}', a word zanity.toml bans{s}{s}, so the name says less than it should.", .{ what, d.name, word, if (where.len > 0) " in " else "", where }) });
+        return;
+    }
+    if (!run.enabled.enabled("non-canonical-term")) return;
+    const renamed = try respelled(text, d.name, word, term.canonical);
+    const thing = switch (d.kind) {
+        .definition => "it",
+        .module => "the file",
+        .package => "the directory",
+    };
+    const extension = if (d.kind == .module) std.fs.path.extension(d.path) else "";
+    if (std.ascii.eqlIgnoreCase(renamed, d.name)) assert.panic("renaming '{s}' gave the same name; the alias '{s}' and '{s}' must differ", .{ d.name, word, term.canonical });
+    const pending = run.pending orelse assert.panic("reporting '{s}' with no pending renames; checkVocabulary() sets them", .{d.name});
+    const id = if (d.kind == .definition) pending.ask(d.name, renamed) else 0;
+    try run.findings.add(.{ .path = d.path, .line = d.line, .column = d.column, .rule = "non-canonical-term", .message = try text.format("{s}'{s}' says '{s}', but the project's word for it is '{s}', so a reader searching for '{s}' won't find it.", .{ what, d.name, word, term.canonical, term.canonical }), .fix = try text.format("Rename {s} to '{s}{s}'.", .{ thing, renamed, extension }), .rename = id });
+}
+
+/// Finds every use of each name to rename, and says in each finding how many --fix changes, or
+/// why it changes none: the new name is written somewhere already, or a file couldn't be read.
+fn renameEverywhere(run: Run, pending: *rename.RequestedRenames, files: []const []const u8) error{LimitExceeded}!void {
+    if (pending.len == 0) assert.panic("renaming with no renames asked for; call renameEverywhere() only when a finding asked", .{});
+    try rename.findUses(run.reading, pending, files, run.renames);
+    const findings = run.findings.items();
+    for (findings) |*f| {
+        if (f.rename == 0) continue;
+        const r = pending.renames[f.rename - 1];
+        if (r.uses == 0) assert.panic("'{s}' has no uses in the checked files, though it is defined in {s}; the definition itself is one", .{ r.old, f.path });
+        if (r.taken) |place| {
+            f.rename = 0;
+            f.fix = if (place.line) |line|
+                try run.text.format("Rename it to '{s}' by hand: '{s}' is already written at {s}:{d}, so --fix leaves it.", .{ r.new, r.new, place.path, line + 1 })
+            else
+                try run.text.format("Rename it to '{s}' by hand: {s} couldn't be read to rename it there, so --fix leaves it.", .{ r.new, place.path });
             continue;
         }
-        if (!enabled.enabled("non-canonical-term")) continue;
-        const renamed = try respelled(text, d.name, word, term.canonical);
-        try findings.add(.{ .path = d.path, .line = d.line, .column = d.column, .rule = "non-canonical-term", .message = try text.format("'{s}' says '{s}', but the project's word for it is '{s}', so a reader searching for '{s}' won't find it.", .{ d.name, word, term.canonical, term.canonical }), .fix = try text.format("Rename it to '{s}'.", .{renamed}) });
+        f.fix = try run.text.format("Rename it to '{s}' in its {d} {s} across {d} {s}.", .{ r.new, r.uses, if (r.uses == 1) "use" else "uses", r.files, if (r.files == 1) "file" else "files" });
     }
-    if (findings.len - before > 2 * max_words) assert.panic("'{s}' got {d} vocabulary findings; each of its {d} words gives at most one", .{ d.name, findings.len - before, max_words });
 }
 
 /// `name` with `word`, a slice of it, replaced by `canonical` in the same case: all capitals,
@@ -123,11 +231,14 @@ fn conflicts(run: Run) error{LimitExceeded}!void {
     const findings = run.findings;
     const before = findings.len;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try text.copy(anchor.configPath(&buffer));
+    const path = try text.copy(anchor.configPath(&buffer) catch {
+        memory.setExceededLimit("bytes in the path from here to zanity.toml");
+        return error.LimitExceeded;
+    });
     const settings = anchor.config;
     const terms = settings.vocabulary();
     for (terms, 0..) |a, i| for (terms[i + 1 ..]) |b| {
-        const message = if (a.canonical.len == 0 and std.ascii.eqlIgnoreCase(a.word, b.canonical) or b.canonical.len == 0 and std.ascii.eqlIgnoreCase(b.word, a.canonical))
+        const message = if ((a.canonical.len == 0 and std.ascii.eqlIgnoreCase(a.word, b.canonical)) or (b.canonical.len == 0 and std.ascii.eqlIgnoreCase(b.word, a.canonical)))
             try text.format("'{s}' is both banned and the canonical word for something, so every name that uses it is reported.", .{if (a.canonical.len == 0) a.word else b.word})
         else if (a.canonical.len > 0 and b.canonical.len > 0 and std.ascii.eqlIgnoreCase(a.word, b.word) and !std.ascii.eqlIgnoreCase(a.canonical, b.canonical))
             try text.format("'{s}' stands for '{s}' on line {d} but for '{s}' here, so the same name is told to become two different ones.", .{ b.word, a.canonical, a.line, b.canonical })
@@ -148,8 +259,8 @@ fn conflicts(run: Run) error{LimitExceeded}!void {
 /// counting edits ignoring case.
 fn similarity(a: []const u8, b: []const u8) f64 {
     if (a.len == 0 or b.len == 0) assert.panic("comparing '{s}' with '{s}', and one is empty; TomlReader must reject an empty domain or context name, so check where it reads table headers", .{ a, b });
-    if (a.len > 64 or b.len > 64) return if (std.ascii.eqlIgnoreCase(a, b)) 1 else 0;
-    var row: [65]usize = undefined;
+    if (a.len > max_similar_length or b.len > max_similar_length) return if (std.ascii.eqlIgnoreCase(a, b)) 1 else 0;
+    var row: [max_similar_length + 1]usize = undefined;
     for (0..b.len + 1) |j| row[j] = j;
     for (a, 1..) |ca, i| {
         var diagonal = row[0];

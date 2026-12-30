@@ -1,3 +1,5 @@
+//! What each supported language gives zanity: its grammar, its query files and its tables, built
+//! at compile time from languages/manifest.zon.
 const std = @import("std");
 const manifest = @import("manifest.zig");
 
@@ -20,7 +22,8 @@ pub const Adapter = struct {
     tables: *const Tables,
     families: []const QueryFile,
     query: []const u8,
-    not_applicable: []const []const u8,
+    not_applicable: []const manifest.RuleOmission,
+    unsupported: []const manifest.RuleOmission,
 };
 
 fn families(comptime entry: manifest.Entry) []const QueryFile {
@@ -61,11 +64,12 @@ pub const all: []const Adapter = blk: {
             .revision = @embedFile(entry.name ++ "/grammar/REVISION") ++ @embedFile("tables.zon"),
             .extensions = entry.extensions,
             .ecosystem = entry.ecosystem,
-            .grammar = @extern(*const Grammar, .{ .name = "tree_sitter_" ++ entry.name }),
+            .grammar = @extern(*const Grammar, .{ .name = "tree_sitter_" ++ if (entry.symbol.len > 0) entry.symbol else entry.name }),
             .families = families(entry),
             .query = querySource(entry),
             .tables = tablesFor(entry.ecosystem),
             .not_applicable = entry.not_applicable,
+            .unsupported = entry.unsupported,
         };
     }
     const final = out;

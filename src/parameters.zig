@@ -4,11 +4,11 @@ const assert = @import("assert.zig");
 const ts = @import("ts.zig");
 const captures = @import("captures.zig");
 const check = @import("check.zig");
-const hazards = @import("hazards.zig");
 const File = check.File;
 const Context = check.Context;
 const contains = check.contains;
 const memory = @import("memory.zig");
+const facts_module = @import("facts.zig");
 const strings = @import("strings.zig");
 const rules = @import("rules.zig");
 const naming = @import("naming.zig");
@@ -164,7 +164,7 @@ fn list(text: *memory.Text, names: []const []const u8, shared: ?Shared) !void {
 pub fn checkUnusedParameters(self: *File, ctx: Context, name: []const u8) !void {
     if (ctx.family != .function) assert.panic("{s}: checking the parameters of {f}, which is a {t}, not a function; call checkUnusedParameters() only from closeFunction()", .{ self.work.facts.path, ctx.node.where(), ctx.family });
     if (!self.checker.enabled.enabled("dead-parameter")) return;
-    if (!ctx.body or ctx.is_test or self.codeLinesIn(ctx.span) <= 2) return;
+    if (!ctx.body or ctx.is_test or self.countCodeLines(ctx.span) <= 2) return;
     if (contains(self.tables.fixed_signatures, name) or signatureFixedElsewhere(self, ctx, name)) return;
     const reference = self.checker.compiled.id("local.reference") orelse return;
     const field = self.checker.compiled.id("parameter.field");
@@ -172,7 +172,7 @@ pub fn checkUnusedParameters(self: *File, ctx: Context, name: []const u8) !void 
     const signature = self.s.signature.items();
     if (ctx.parameter_start + ctx.parameter_count > signature.len) assert.panic("{s}: '{s}' owns parameters {d}..{d}, but only {d} are recorded; parameter() must add each parameter to the signature as it counts it", .{ self.work.facts.path, name, ctx.parameter_start, ctx.parameter_start + ctx.parameter_count, signature.len });
     for (signature[ctx.parameter_start..][0..ctx.parameter_count]) |parameter| {
-        if (!checkable(self, ctx, parameter.name, .{ .header_start = header_start, .field = field })) continue;
+        if (!callerMustPass(self, ctx, parameter.name, .{ .header_start = header_start, .field = field })) continue;
         if (referenced(self, ctx, parameter.name, reference)) continue;
         try reportUnused(self, ctx, parameter.name, name);
     }
@@ -183,10 +183,10 @@ const Header = struct { header_start: u32, field: ?captures.Id };
 
 /// Whether `parameter` is one of the function's own parameters that a caller must pass a value
 /// for: declared in its header, not a field, `self`, `this` or a name starting `_`.
-fn checkable(self: *File, ctx: Context, parameter: ts.Node, header: Header) bool {
+fn callerMustPass(self: *File, ctx: Context, parameter: ts.Node, header: Header) bool {
     const at = ts.ts_node_start_byte(parameter);
     if (at < header.header_start or at >= ctx.body_start or self.index.marks(parameter, header.field)) return false;
-    if (!declaredBy(self, ctx.node, parameter)) return false;
+    if (!ownParameter(self, ctx.node, parameter)) return false;
     const text = parameter.text(self.source);
     if (text.len > 0 and at + text.len > ts.ts_node_end_byte(ctx.span)) assert.panic("{s}: the parameter '{s}' runs past its function {f}; capture parameters inside @function.outer", .{ self.work.facts.path, text, ctx.node.where() });
     if (header.header_start > ctx.body_start) assert.panic("{s}: the header of {f} starts at {d}, after its body at {d}; the name comes before the body", .{ self.work.facts.path, ctx.node.where(), header.header_start, ctx.body_start });
@@ -200,6 +200,7 @@ fn reportUnused(self: *File, ctx: Context, parameter: ts.Node, name: []const u8)
     if (!try self.report(parameter, "dead-parameter", try self.say("'{s}' is a parameter of '{s}' that its body never uses, so every caller passes a value for nothing.", .{ text, name }))) return;
     const calls = callsIn(self.source, name, ts.ts_node_start_byte(ctx.name orelse ctx.node));
     const finding = self.s.diagnostics.last().?;
+    finding.subject = facts_module.nameHash(name);
     finding.fix = if (calls == 0)
         try self.say("Remove '{s}' from '{s}', and its argument from the calls to '{s}' in other files; if the body was meant to use '{s}', that is the bug to fix instead.", .{ text, name, name, text })
     else
@@ -264,7 +265,7 @@ fn referenced(self: *File, ctx: Context, parameter: ts.Node, reference: captures
     const end = ts.ts_node_end_byte(ctx.span);
     if (ts.ts_node_start_byte(parameter) < start or ts.ts_node_end_byte(parameter) > end) assert.panic("{s}: the parameter '{s}' at {f} lies outside its function {f}; capture parameters inside @function.outer", .{ self.work.facts.path, text, parameter.where(), ctx.node.where() });
     if (text.len == 0) assert.panic("{s}: the parameter at {f} has no name; @parameter.name must capture the identifier", .{ self.work.facts.path, parameter.where() });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, captures.startsBefore);
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
         if (t.id != reference or t.node.eql(parameter)) continue;
@@ -276,14 +277,33 @@ fn referenced(self: *File, ctx: Context, parameter: ts.Node, reference: captures
 
 /// Whether `name` is one of the function's own parameters rather than one inside a parameter's type,
 /// such as `msg` in `logger: (msg: string) => void`: in every grammar a parameter's name sits at
-/// most three levels below its function (name, parameter, parameter list, function).
-fn declaredBy(self: *File, function: ts.Node, name: ts.Node) bool {
+/// most four levels below its function: name, parameter, parameter list, function, and in Odin the
+/// declaration, `name :: proc(...)`, that binds the function's value to its name.
+fn ownParameter(self: *File, function: ts.Node, name: ts.Node) bool {
     if (ts.ts_node_start_byte(name) < ts.ts_node_start_byte(function)) assert.panic("{s}: the parameter {f} starts before its function {f}; capture parameters inside @function.outer", .{ self.work.facts.path, name.where(), function.where() });
     var current = name;
-    for (0..3) |_| {
+    for (0..4) |_| {
         current = current.parent() orelse return false;
         if (current.eql(function)) return true;
     }
     if (current.eql(name)) assert.panic("{s}: climbing from {f} stayed on it; parent() must return the enclosing node", .{ self.work.facts.path, name.where() });
     return false;
+}
+
+/// Drops the findings about functions some file passes as a value, as `Calculator::cost` passes
+/// `cost`: the type it is passed as fixes its parameters, so an unused one is no reason to change it.
+pub fn dropPassed(facts: *const facts_module.Facts, findings: *memory.Bounded(facts_module.Finding)) void {
+    const passed = facts.passed.items();
+    if (passed.len == 0) return;
+    const before = findings.len;
+    if (before > findings.capacity()) assert.panic("{d} findings in room for {d}; Bounded.add() refuses to grow past its buffer", .{ before, findings.capacity() });
+    var kept: usize = 0;
+    for (findings.items()) |f| {
+        const cancelled = f.subject != 0 and std.mem.indexOfScalar(u64, passed, f.subject) != null;
+        if (cancelled) continue;
+        findings.items()[kept] = f;
+        kept += 1;
+    }
+    findings.len = kept;
+    if (findings.len > before) assert.panic("dropping passed functions' findings grew them from {d} to {d}; it only removes", .{ before, findings.len });
 }

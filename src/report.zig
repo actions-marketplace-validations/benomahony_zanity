@@ -1,49 +1,85 @@
 const std = @import("std");
 const assert = @import("assert.zig");
-const zrich = @import("zcli").zrich;
+const zrich = @import("zclig").zrich;
 const rules = @import("rules.zig");
 const memory = @import("memory.zig");
 const Finding = @import("facts.zig").Finding;
+const report_totals = @import("report_totals.zig");
+/// The narrowest `line:column`, as in `1:1`.
+const min_location_width = 3;
+/// The widest `line:column`, two 10-digit numbers and a colon.
+const max_location_width = 21;
+/// Room for one preview line's location.
+const preview_line_bytes = 512;
+/// Spaces between a preview's columns.
+const column_gap = 2;
+/// The narrowest room a shortened message is still readable in.
+const min_message_room = 20;
+/// What marks a shortened message.
+const ellipsis = "...";
 
 const quiet: zrich.Style = .{ .dim = true };
 
-pub const Counts = struct {
-    files: usize,
-    errors: usize = 0,
-    warnings: usize = 0,
-    flagged: usize = 0,
-};
+/// Where an index's finding has been moved to its sorted place.
+const moved = std.math.maxInt(u32);
 
-pub fn sortFindings(findings: []Finding) void {
-    std.mem.sort(Finding, findings, {}, findingOrder);
+/// Sorts the findings a check reports by path, line and column, leaving findings at the same
+/// place in the order the rules reported them. A finding is over a hundred bytes, so it sorts
+/// their indices in `order` and then moves each finding once.
+pub fn sortFindings(findings: []Finding, order: []u32) void {
+    if (findings.len >= moved) assert.panic("{d} findings is more than a report can number; raise the u32 counts in report.zig", .{findings.len});
+    if (order.len < findings.len) assert.panic("sorting {d} findings with room to order {d}; reserve memory.Limits.findings indices", .{ findings.len, order.len });
+    const indices = order[0..findings.len];
+    for (indices, 0..) |*index, i| index.* = @intCast(i);
+    std.sort.pdq(u32, indices, findings, indexOrder);
+    for (0..indices.len) |start| {
+        if (indices[start] == moved) continue;
+        const first = findings[start];
+        var at = start;
+        for (0..indices.len) |_| {
+            const from = indices[at];
+            indices[at] = moved;
+            if (from == start) {
+                findings[at] = first;
+                break;
+            }
+            findings[at] = findings[from];
+            at = from;
+        }
+    }
     if (!std.sort.isSorted(Finding, findings, {}, findingOrder)) assert.panic("expected findings sorted by path and position, got {d} findings out of order; sort with findingOrder before checking the order", .{findings.len});
-    if (findings.len >= std.math.maxInt(u32)) assert.panic("{d} findings is more than a report can number; raise the u32 counts in report.zig", .{findings.len});
+}
+
+/// Index order for sortFindings(): by finding, then by index, which keeps equal findings stable.
+fn indexOrder(findings: []const Finding, a: u32, b: u32) bool {
+    if (a >= findings.len) assert.panic("ordering finding {d} of {d}; sortFindings() fills indices below the count", .{ a, findings.len });
+    if (b >= findings.len) assert.panic("ordering finding {d} of {d}; sortFindings() fills indices below the count", .{ b, findings.len });
+    return switch (compareFindings(findings[a], findings[b])) {
+        .lt => true,
+        .gt => false,
+        .eq => a < b,
+    };
 }
 
 fn findingOrder(_: void, a: Finding, b: Finding) bool {
-    if (a.path.len == 0) assert.panic("a {s} finding at line {d} has no path; findings are added with the path of the file checked", .{ a.rule, a.line + 1 });
-    if (b.path.len == 0) assert.panic("a {s} finding at line {d} has no path; findings are added with the path of the file checked", .{ b.rule, b.line + 1 });
-    const by_path = std.mem.order(u8, a.path, b.path);
-    if (by_path != .eq) return by_path == .lt;
-    if (a.line != b.line) return a.line < b.line;
-    if (a.column != b.column) return a.column < b.column;
-    return std.mem.order(u8, a.rule, b.rule) == .lt;
+    if (a.rule.len == 0) assert.panic("a finding at {s}:{d} has no rule; every finding is reported under one", .{ a.path, a.line + 1 });
+    if (b.rule.len == 0) assert.panic("a finding at {s}:{d} has no rule; every finding is reported under one", .{ b.path, b.line + 1 });
+    return compareFindings(a, b) == .lt;
 }
 
-pub fn count(findings: []const Finding, files: usize) Counts {
-    var counts: Counts = .{ .files = files };
-    var previous: []const u8 = "";
-    for (findings) |f| {
-        switch ((rules.find(f.rule) orelse unreachable).severity) {
-            .@"error" => counts.errors += 1,
-            .warning, .information => counts.warnings += 1,
-        }
-        if (!std.mem.eql(u8, previous, f.path)) counts.flagged += 1;
-        previous = f.path;
-    }
-    if (counts.errors + counts.warnings != findings.len) assert.panic("counted {d} errors and {d} warnings among {d} findings; a severity is missing from count()", .{ counts.errors, counts.warnings, findings.len });
-    if (counts.flagged > findings.len) assert.panic("counted {d} flagged files from {d} findings; findings must be sorted by path before counting", .{ counts.flagged, findings.len });
-    return counts;
+fn compareFindings(a: Finding, b: Finding) std.math.Order {
+    if (a.path.len == 0) assert.panic("a {s} finding at line {d} has no path; findings are added with the path of the file checked", .{ a.rule, a.line + 1 });
+    if (b.path.len == 0) assert.panic("a {s} finding at line {d} has no path; findings are added with the path of the file checked", .{ b.rule, b.line + 1 });
+    // Findings of one file nearly always share its path's bytes, which needs no comparing.
+    const same_path = a.path.ptr == b.path.ptr and a.path.len == b.path.len;
+    const by_path = if (same_path) .eq else std.mem.order(u8, a.path, b.path);
+    if (by_path != .eq) return by_path;
+    if (a.line != b.line) return std.math.order(a.line, b.line);
+    if (a.column != b.column) return std.math.order(a.column, b.column);
+    const by_rule = std.mem.order(u8, a.rule, b.rule);
+    if (by_rule != .eq) return by_rule;
+    // Two renames of one name edit the same bytes; the lower number goes first in every file.
+    return std.math.order(a.rename, b.rename);
 }
 
 /// What one file's findings add up to: `findings[start..end]` are its findings.
@@ -96,14 +132,9 @@ fn summariseFiles(sink: Sink, findings: []const Finding) !void {
 /// Counts one file's errors and warnings.
 fn summariseFile(path: []const u8, findings: []const Finding, start: usize) FileTally {
     if (findings.len == 0) assert.panic("tallying {s} with no findings; only files with findings get a row, so summarise() must skip files with none", .{path});
-    var tally: FileTally = .{ .path = path, .start = start, .end = start + findings.len };
-    for (findings) |f| {
-        switch (rules.all[ruleIndex(f.rule)].severity) {
-            .@"error" => tally.errors += 1,
-            .warning, .information => tally.warnings += 1,
-        }
-    }
-    if (tally.errors + tally.warnings != findings.len) assert.panic("{s}: counted {d} errors and {d} warnings among {d} findings; every finding is an error or a warning, so check the severity switch in summariseFile()", .{ path, tally.errors, tally.warnings, findings.len });
+    const counted = report_totals.count(findings, 1, 0);
+    const tally: FileTally = .{ .path = path, .start = start, .end = start + findings.len, .errors = @intCast(counted.errors), .warnings = @intCast(counted.warnings) };
+    if (tally.errors + tally.warnings != findings.len) assert.panic("{s}: counted {d} errors and {d} warnings among {d} findings; every finding is an error or a warning, so check the severity switch in report_totals.count()", .{ path, tally.errors, tally.warnings, findings.len });
     if (tally.end <= tally.start) assert.panic("{s}: tally covers findings {d}..{d}; the range must run forwards within the findings, so check how summarise() sets start and end", .{ path, tally.start, tally.end });
     return tally;
 }
@@ -141,7 +172,7 @@ fn choosePreview(findings: []const Finding) Preview {
         preview.where = @max(preview.where, f.path.len + 1 + locationWidth(f));
         preview.rule = @max(preview.rule, f.rule.len);
     }
-    if (preview.where < "a:1:1".len or preview.rule == 0) assert.panic("the preview's columns came out {d} and {d} wide; a location is at least 'a:1:1' and every finding names its rule", .{ preview.where, preview.rule });
+    if (preview.where < "a:1:1".len or preview.rule == 0) assert.panic("the preview's columns came out {d} and {d} wide; fix choosePreview() to measure every selected location and rule", .{ preview.where, preview.rule });
     if (preview.len > preview_findings) assert.panic("picked {d} findings to show, past the {d} the preview holds; the loops stop at preview_findings", .{ preview.len, preview_findings });
     return preview;
 }
@@ -154,22 +185,32 @@ fn renderPreview(console: zrich.Console, findings: []const Finding) !void {
     if (preview.len == 0) assert.panic("choosePreview selected nothing from {d} findings; it must choose at least one", .{findings.len});
     if (preview.len > findings.len) assert.panic("choosePreview selected {d} indices from {d} findings; it cannot select more than exist", .{ preview.len, findings.len });
     const out = console.writer;
-    var buffer: [512]u8 = undefined;
+    var buffer: [preview_line_bytes]u8 = undefined;
     for (preview.picked[0..preview.len]) |i| {
         const f = findings[i];
         const severity = rules.all[ruleIndex(f.rule)].severity;
         const location = std.fmt.bufPrint(&buffer, "{s}:{d}:{d}", .{ f.path, f.line + 1, f.column + 1 }) catch f.path;
         try out.writeAll(location);
-        try out.splatByteAll(' ', preview.where - @min(preview.where, location.len) + 2);
-        try console.styled(label(severity), severityStyle(severity));
-        try out.splatByteAll(' ', "warning".len - label(severity).len + 2);
+        try out.splatByteAll(' ', preview.where - @min(preview.where, location.len) + column_gap);
+        try console.styled(severityLabel(severity), severityStyle(severity));
+        try out.splatByteAll(' ', "warning".len - severityLabel(severity).len + column_gap);
         try console.styled(f.rule, quiet);
-        try out.splatByteAll(' ', preview.rule - f.rule.len + 2);
+        try out.splatByteAll(' ', preview.rule - f.rule.len + column_gap);
         const message = brief(f.message);
-        const room = console.options.width -| (preview.where + 2 + "warning".len + 2 + preview.rule + 2);
-        if (message.len <= room or room < 20) try out.print("{s}\n", .{message}) else try out.print("{s}...\n", .{message[0 .. room - 3]});
+        const room = console.options.width -| (preview.where + column_gap + "warning".len + column_gap + preview.rule + column_gap);
+        if (message.len <= room or room < min_message_room) try out.print("{s}\n", .{message}) else try out.print("{s}" ++ ellipsis ++ "\n", .{message[0 .. room - ellipsis.len]});
     }
     if (findings.len > preview.len) try console.styled(try std.fmt.bufPrint(&buffer, "+{d} more\n", .{findings.len - preview.len}), quiet);
+}
+
+/// Every finding on its own line, as compilers print them, with nothing grouped or left out.
+pub fn renderList(out: *std.Io.Writer, findings: []const Finding) !void {
+    if (!std.sort.isSorted(Finding, findings, {}, findingOrder)) assert.panic("expected findings sorted by path and position, got {d} findings out of order; call sortFindings() before renderList()", .{findings.len});
+    for (findings) |f| {
+        const severity = rules.all[ruleIndex(f.rule)].severity;
+        try out.print("{s}:{d}:{d}: {s} [{s}] {s}\n", .{ f.path, f.line + 1, f.column + 1, severityLabel(severity), f.rule, f.message });
+    }
+    if (findings.len > 0 and findings[findings.len - 1].path.len == 0) assert.panic("listed a {s} finding with no path; findings are added with the path of the file checked", .{findings[findings.len - 1].rule});
 }
 
 /// One row per file with findings, worst first, up to `table_files`, then one row for the rest and
@@ -182,7 +223,7 @@ fn renderTable(sink: Sink, findings: []const Finding) !void {
     if (tallies.len > findings.len) assert.panic("{d} files with findings among {d} findings; each tallied file has at least one", .{ tallies.len, findings.len });
     std.mem.sort(FileTally, tallies, {}, worstFirst);
     const listed = @min(tallies.len, table_files);
-    var rows: [table_files + 1]Row = undefined;
+    var rows: [table_files + 1]TableLine = undefined;
     for (tallies[0..listed], 0..) |t, i| rows[i] = .{ .name = t.path, .counts = .{ .errors = t.errors, .warnings = t.warnings }, .most = mostCommon(findings, tallies[i .. i + 1]) };
     var filled = listed;
     var total: Pair = .{};
@@ -199,7 +240,7 @@ fn renderTable(sink: Sink, findings: []const Finding) !void {
 }
 
 const Pair = struct { errors: u32 = 0, warnings: u32 = 0 };
-const Row = struct { name: []const u8, counts: Pair, most: []const u8 };
+const TableLine = struct { name: []const u8, counts: Pair, most: []const u8 };
 
 /// The rule that fired most in the files of `tallies`.
 fn mostCommon(findings: []const Finding, tallies: []const FileTally) []const u8 {
@@ -217,7 +258,7 @@ fn mostCommon(findings: []const Finding, tallies: []const FileTally) []const u8 
 }
 
 /// Writes the file rows and a separated total through zrich, which owns fitting and borders.
-fn writeTable(sink: Sink, rows: []const Row, total: Row) !void {
+fn writeTable(sink: Sink, rows: []const TableLine, total: TableLine) !void {
     if (rows.len == 0) assert.panic("writing a report table with no files; renderTable() returns when no file has findings", .{});
     const console = sink.console;
     var cells: [table_files + 1][4]zrich.Cell = undefined;
@@ -254,7 +295,7 @@ fn writeTable(sink: Sink, rows: []const Row, total: Row) !void {
 
 /// How often each rule fired and in how many files, and the fired rules' indexes in rules.all,
 /// errors first and then the most frequent.
-const Fired = struct {
+pub const Fired = struct {
     per_rule: [rules.all.len]u32 = @splat(0),
     files: [rules.all.len]u32 = @splat(0),
     order: [rules.all.len]usize = undefined,
@@ -262,7 +303,7 @@ const Fired = struct {
 
     /// Counts `findings`, which are sorted by path, so a rule's findings in one file are adjacent
     /// among that rule's.
-    fn initFired(findings: []const Finding) Fired {
+    pub fn initFired(findings: []const Finding) Fired {
         var fired: Fired = .{};
         var last_path: [rules.all.len][]const u8 = @splat("");
         for (findings) |f| {
@@ -304,23 +345,23 @@ fn ruleIndex(name: []const u8) usize {
 
 fn locationWidth(f: Finding) usize {
     const width = digits(f.line + 1) + 1 + digits(f.column + 1);
-    if (width < 3) assert.panic("'{d}:{d}' is {d} characters wide; a location is at least '1:1', so pass line and column counted from 1", .{ f.line + 1, f.column + 1, width });
-    if (width > 21) assert.panic("'{d}:{d}' is {d} characters wide; the report pads locations to at most 21, so widen the padding in renderFile() for larger files", .{ f.line + 1, f.column + 1, width });
+    if (width < min_location_width) assert.panic("'{d}:{d}' is {d} characters wide; a location is at least '1:1', so pass line and column counted from 1", .{ f.line + 1, f.column + 1, width });
+    if (width > max_location_width) assert.panic("'{d}:{d}' is {d} characters wide; the report pads locations to at most 21, so widen the padding in renderFile() for larger files", .{ f.line + 1, f.column + 1, width });
     return width;
 }
 
-fn label(severity: rules.Severity) []const u8 {
+pub fn severityLabel(severity: rules.Severity) []const u8 {
     const text = switch (severity) {
         .@"error" => "error",
         .warning => "warning",
         .information => "info",
     };
-    if (text.len == 0) assert.panic("severity {t} has an empty label; give it a label in label()'s switch", .{severity});
+    if (text.len == 0) assert.panic("severity {t} has an empty label; give it a label in severityLabel()'s switch", .{severity});
     if (text.len > "warning".len) assert.panic("severity label '{s}' is longer than 'warning', which the report pads to, so shorten it or widen the padding in renderFile()", .{text});
     return text;
 }
 
-fn severityStyle(severity: rules.Severity) zrich.Style {
+pub fn severityStyle(severity: rules.Severity) zrich.Style {
     const colour: zrich.NamedColor = switch (severity) {
         .@"error" => .red,
         .warning => .yellow,
@@ -338,63 +379,9 @@ fn digits(value: usize) usize {
     return result;
 }
 
-/// Findings for a coding agent: the totals and what to run next first, so a truncated read still
-/// has them, then each rule that fired, errors first, with its fix once and up to `limit` of its
-/// findings by file as `line:column message`, `[--fix]` marking those zanity can fix itself. A
-/// finding's own fix follows it only when it has one beyond the rule's. `limit` 0 shows them all.
-pub fn renderAgent(out: *std.Io.Writer, report: AgentReport) !void {
-    const findings = report.findings;
-    const counts = report.counts;
-    const paths = report.paths;
-    if (paths.len == 0) assert.panic("rendering agent output with no paths to name in the next command; pass the paths the run checked", .{});
-    if (counts.errors + counts.warnings != findings.len) assert.panic("rendering {d} findings for {d} errors and {d} warnings; count() the findings being rendered", .{ findings.len, counts.errors, counts.warnings });
-    const files = if (counts.files == 1) "file" else "files";
-    if (findings.len == 0) return out.print("zanity: checked {d} {s}, no issues found.\n", .{ counts.files, files });
-    var fixable: usize = 0;
-    for (findings) |f| fixable += @intFromBool(f.edit != null);
-    try out.print("zanity: {d} {s}, {d} {s} in {d}/{d} {s}", .{ counts.errors, if (counts.errors == 1) "error" else "errors", counts.warnings, if (counts.warnings == 1) "warning" else "warnings", counts.flagged, counts.files, files });
-    if (fixable > 0) {
-        const scope: CheckedPaths = .{ .paths = paths };
-        try out.print("; {d} [--fix].\nNext: `zanity check {f} --fix`, fix the rest", .{ fixable, scope });
-    } else try out.writeAll(".\nNext: fix these");
-    try out.writeAll(", rerun with --strict. Don't silence rules.\n");
-    const fired = Fired.initFired(findings);
-    var budget = report.limit;
-    var listed = false;
-    for (fired.order[0..fired.count]) |index| {
-        const tally: RuleTally = .{ .index = index, .total = fired.per_rule[index], .files = fired.files[index] };
-        if (report.limit == 0 or budget > 0) {
-            var part = report;
-            part.limit = budget;
-            budget -|= try renderAgentRule(out, part, tally);
-            continue;
-        }
-        const rule = rules.all[index];
-        if (!listed) try out.writeAll("\nAlso, to see with --rules <name>:\n");
-        listed = true;
-        try out.print("  {s} [{s}] {d} in {d} {s}\n", .{ rule.name, label(rule.severity), tally.total, tally.files, if (tally.files == 1) "file" else "files" });
-    }
-    if (report.limit > 0 and budget > report.limit) assert.panic("showed findings past the budget of {d}; renderAgentRule() shows at most what remains", .{report.limit});
-}
-
-/// Whether any of the first `limit` findings of `rule` has no fix of its own, so the rule's advice is
-/// needed; 0 means all of them.
-fn anyWithoutFix(findings: []const Finding, rule: []const u8, limit: u32) bool {
-    if (rule.len == 0) assert.panic("looking for findings of an unnamed rule; every rule has a name", .{});
-    var seen: u32 = 0;
-    for (findings) |f| {
-        if (!std.mem.eql(u8, f.rule, rule)) continue;
-        if (limit > 0 and seen == limit) break;
-        seen += 1;
-        if (f.fix.len == 0) return true;
-    }
-    if (seen == 0) assert.panic("no finding of '{s}' to show; renderAgentRule() runs only for rules that fired", .{rule});
-    return false;
-}
-
 /// A finding's message or fix without its explanation, which is the same for every finding of its rule:
 /// "'x' is written 3 times in 'f'" from "..., so a change to it has to be made in every copy."
-fn brief(message: []const u8) []const u8 {
+pub fn brief(message: []const u8) []const u8 {
     if (message.len == 0) assert.panic("shortening an empty message; every finding says what is wrong", .{});
     const end = std.mem.indexOf(u8, message, ", so ") orelse message.len;
     const kept = std.mem.trimEnd(u8, message[0..end], ".");
@@ -402,76 +389,5 @@ fn brief(message: []const u8) []const u8 {
     return kept;
 }
 
-/// What renderAgent() reports: the run's sorted findings and their counts, the paths it checked,
-/// and how many findings to show in all, 0 for every one; rules past that are listed by name.
-pub const AgentReport = struct { findings: []const Finding, counts: Counts, paths: []const []const u8, limit: u32 };
-
 /// A rule that fired: its index in rules.all, its findings, and the files they are in.
-const RuleTally = struct { index: usize, total: u32, files: u32 };
-
-/// One rule's heading, then up to `limit` of its findings and a count of the rest; returns how many
-/// it showed. A
-/// finding with a fix of its own shows only that fix, which names what to change; one without
-/// shows its message without the explanation its rule's findings share.
-fn renderAgentRule(out: *std.Io.Writer, report: AgentReport, tally: RuleTally) !u32 {
-    const findings = report.findings;
-    const limit = report.limit;
-    const rule = rules.all[tally.index];
-    if (tally.total == 0 or tally.files > tally.total) assert.panic("{s} fired {d} times in {d} files; a rule renders only when it fired, in at most one file per finding", .{ rule.name, tally.total, tally.files });
-    try out.print("\n{s} [{s}] {d} in {d} {s}", .{ rule.name, label(rule.severity), tally.total, tally.files, if (tally.files == 1) "file" else "files" });
-    if (anyWithoutFix(findings, rule.name, limit)) try out.print(": {s}", .{rule.advice});
-    try out.writeByte('\n');
-    var shown: u32 = 0;
-    var path: []const u8 = "";
-    for (findings) |f| {
-        if (!std.mem.eql(u8, f.rule, rule.name)) continue;
-        if (limit > 0 and shown == limit) break;
-        shown += 1;
-        if (!std.mem.eql(u8, path, f.path)) try out.print("  {s}\n", .{f.path});
-        path = f.path;
-        try out.print("    {d}:{d}{s} ", .{ f.line + 1, f.column + 1, if (f.edit != null) " [--fix]" else "" });
-        try out.print("{s}.\n", .{brief(if (f.fix.len > 0) f.fix else f.message)});
-    }
-    if (shown < tally.total) try out.print("  +{d} more: --rules {s} --limit 0\n", .{ tally.total - shown, rule.name });
-    if (shown > tally.total) assert.panic("showed {d} {s} findings of {d}; show only the rule's own findings", .{ shown, rule.name, tally.total });
-    return shown;
-}
-
-/// The paths a run checked, written as they would be typed after `zanity check`.
-const CheckedPaths = struct {
-    paths: []const []const u8,
-
-    pub fn format(self: CheckedPaths, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.paths.len == 0) assert.panic("writing a command with no paths; renderAgent() refuses an empty list", .{});
-        for (self.paths, 0..) |path, i| {
-            if (path.len == 0) assert.panic("path {d} of {d} is empty; zcli passes each path as typed, and none can be empty", .{ i + 1, self.paths.len });
-            if (i > 0) try w.writeByte(' ');
-            try w.writeAll(path);
-        }
-    }
-};
-
-pub fn summarise(console: zrich.Console, counts: Counts) !void {
-    if (counts.flagged > counts.files) assert.panic("{d} files flagged out of {d} checked; summarise() must count a file at most once", .{ counts.flagged, counts.files });
-    const files = if (counts.files == 1) "file" else "files";
-    var buffer: [256]u8 = undefined;
-    if (counts.errors + counts.warnings == 0) {
-        const line = try std.fmt.bufPrint(&buffer, "zanity: checked {d} {s}, no issues found", .{ counts.files, files });
-        try console.styled(line, .{ .fg = .{ .named = .green } });
-        try console.writer.writeByte('\n');
-        return;
-    }
-    if (counts.flagged == 0) assert.panic("{d} errors and {d} warnings but no file flagged; count() must flag the file of every finding", .{ counts.errors, counts.warnings });
-    const line = try std.fmt.bufPrint(&buffer, "zanity: {d} {s} and {d} {s} in {d} of {d} {s}", .{
-        counts.errors,
-        if (counts.errors == 1) "error" else "errors",
-        counts.warnings,
-        if (counts.warnings == 1) "warning" else "warnings",
-        counts.flagged,
-        counts.files,
-        files,
-    });
-    const colour: zrich.NamedColor = if (counts.errors > 0) .red else .yellow;
-    try console.styled(line, .{ .fg = .{ .named = colour } });
-    try console.writer.writeByte('\n');
-}
+pub const RuleTally = struct { index: usize, total: u32, files: u32 };

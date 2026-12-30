@@ -17,6 +17,14 @@
   arguments: (arguments
     (_) @call.argument))
 
+; A current-directory handle used immediately by a read with a literal path.
+((call_expression
+  function: (field_expression
+    object: (call_expression) @test.fixture_directory
+    member: (identifier) @_fixture_read)
+  arguments: (arguments . (_) . (string) @test.fixture_path))
+ (#any-of? @_fixture_read "openDir" "readFileAlloc" "realPathFileAlloc"))
+
 (while_statement
   condition: (_) @loop.condition)
 
@@ -117,7 +125,7 @@
   right: _ @assignment.rhs) @assignment.outer
 
 (variable_declaration
-  (identifier) @assignment.lhs
+  (identifier) @assignment.lhs @value.binding
   "="
   _ @assignment.rhs) @assignment.outer
 
@@ -141,6 +149,42 @@
 "null" @literal.none
 
 (anonymous_struct_initializer) @literal.collection
+
+; A string or explicit array literal has an intrinsic non-negative length. Only index known
+; sources at declarations and length reads: an arbitrary field named len can be signed.
+(variable_declaration
+  "="
+  .
+  [(string)
+   (multiline_string)
+   (struct_initializer . (array_type) (initializer_list))] @length.source)
+
+((field_expression
+  object: [(string)
+           (multiline_string)
+           (parenthesized_expression
+             [(string)
+              (multiline_string)
+              (struct_initializer . (array_type) (initializer_list))])] @length.source
+  member: (identifier) @_length_source)
+  (#eq? @_length_source "len"))
+
+((field_expression
+  object: (_) @length.receiver
+  member: (identifier) @_length) @length.read
+  (#eq? @_length "len"))
+
+((binary_expression
+  left: (_) @compare.subject
+  operator: ">="
+  right: (integer) @_length_zero) @compare.non_negative
+  (#eq? @_length_zero "0"))
+
+((binary_expression
+  left: (integer) @_length_zero
+  operator: "<="
+  right: (_) @compare.subject) @compare.non_negative
+  (#eq? @_length_zero "0"))
 
 [
   (identifier)
@@ -210,6 +254,17 @@
     "}"
     .) @catch.swallowed)
 
+; A function named as an error handler whose body is empty drops every error passed to it.
+((function_declaration
+  name: (identifier) @_handler
+  body: (block
+    .
+    "{"
+    .
+    "}"
+    .)) @catch.swallowed
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
+
 (test_declaration) @test.outer
 
 (test_declaration
@@ -253,12 +308,28 @@
       (boolean)
     ]) @definition.constant)
 
+; A file-level name for another file, `const ts = @import("ts.zig")`, or for a declaration reached
+; through one, `const Allocator = std.mem.Allocator`.
+(source_file
+  (variable_declaration
+    (identifier) @name
+    "="
+    .
+    (builtin_function
+      (builtin_identifier) @_import
+      (#eq? @_import "@import"))) @definition.import)
+
+(source_file
+  (variable_declaration
+    (identifier) @name
+    "="
+    .
+    (field_expression)) @definition.alias)
+
 [
   (while_statement)
   (for_statement)
 ] @loop.outer
-
-(function_declaration) @function.outer
 
 ; Engineering error catalogue rules: each `@finding.<rule>` capture is a finding of that rule.
 
@@ -376,11 +447,60 @@
   (assignment_expression)
 ] @declaration.effect
 
+; A literal executable leading argv with no options that can change its working directory.
+((call_expression
+  arguments: (arguments
+    (_)
+    . (anonymous_struct_initializer
+      (initializer_list
+        . (assignment_expression
+          left: (field_expression member: (identifier) @_fixture_argv)
+          right: (unary_expression operator: "&"
+            argument: (anonymous_struct_initializer
+              (initializer_list . (string) @test.fixture_executable))))
+        .))
+    .)) @test.fixture_process_options
+ (#eq? @_fixture_argv "argv"))
+
 ; A check a test makes through std.testing, so a test's checks can be counted.
 ((call_expression
   function: (field_expression
     member: (identifier) @_check)) @test.check
   (#any-of? @_check "expect" "expectEqual" "expectEqualStrings" "expectEqualSlices" "expectEqualDeep" "expectError" "expectApproxEqAbs" "expectApproxEqRel" "expectFmt" "expectStringStartsWith" "expectStringEndsWith"))
+
+; A yes/no check of one comparison, which fails with "TestUnexpectedResult" and hides both sides.
+((call_expression
+  function: (field_expression
+    member: (identifier) @_check)
+  arguments: (arguments
+    .
+    (binary_expression
+      left: _ @opaque.left
+      operator: _ @opaque.key
+      right: _ @opaque.right)
+    .)) @finding.opaque-check
+  (#eq? @_check "expect"))
+
+((call_expression
+  function: (field_expression
+    member: (identifier) @_check)
+  arguments: (arguments
+    .
+    (call_expression
+      function: (field_expression
+        member: (identifier) @opaque.key)
+      arguments: (arguments
+        .
+        (_) @_type
+        .
+        (_) @opaque.left
+        .
+        (_) @opaque.right
+        .))
+    .)) @finding.opaque-check
+  (#eq? @_check "expect")
+  (#eq? @opaque.key "eql")
+  (#eq? @_type "u8"))
 
 ; A test turned off with no condition: `return error.SkipZigTest;` as the test's own statement.
 ; A skip under an `if` says when the test can't run, so it is left alone.
@@ -426,6 +546,47 @@
 (return_expression
   (_) @expression.returned)
 
+; A call whose result something else ends, such as a span: the caller it is returned to, or the
+; struct it is stored on.
+[
+  (return_expression
+    (call_expression) @call.handed_off)
+  (return_expression
+    (try_expression
+      (call_expression) @call.handed_off))
+  (variable_declaration
+    (field_expression)
+    (call_expression) @call.handed_off)
+  (variable_declaration
+    (field_expression)
+    (try_expression
+      (call_expression) @call.handed_off))
+]
+
+; The name a call's result is bound to, such as the span a start returns.
+(variable_declaration
+  (identifier) @binding.name
+  "="
+  (call_expression) @binding.value)
+
+; A name stored on a struct, which then owns what it holds.
+(variable_declaration
+  (field_expression)
+  "="
+  (identifier) @binding.handed_off)
+
+; Text formatted at runtime, into a buffer or a new allocation.
+((call_expression
+  function: (field_expression
+    member: (identifier) @_print)) @string.built
+  (#any-of? @_print "allocPrint" "allocPrintSentinel" "bufPrint" "bufPrintZ"))
+
+((try_expression
+  (call_expression
+    function: (field_expression
+      member: (identifier) @_print))) @string.built
+  (#any-of? @_print "allocPrint" "allocPrintSentinel" "bufPrint" "bufPrintZ"))
+
 ; `pub`, so code outside the file can use it.
 [
   (function_declaration
@@ -436,6 +597,16 @@
 
 ; Names the code refers to, for dead-symbol: every name other than where it is defined.
 (identifier) @reference.name
+
+; A field's own name, where it is declared or initialized, which names a member and never a
+; file-level declaration, so a field named like an import doesn't keep the import alive.
+(container_field
+  name: (identifier) @reference.field)
+
+(initializer_list
+  (assignment_expression
+    left: (field_expression
+      member: (identifier) @reference.field)))
 
 ; Statements that leave the block they are in, so code holding one can't move into a function.
 [
@@ -449,3 +620,648 @@
   operator: ["/" "%"]
   right: [(integer) (float)] @_zero_divisor) @finding.divide-by-zero
   (#any-of? @_zero_divisor "0" "00" "0.0" "0." "0x0" "0o0" "0b0"))
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+
+; Constant-only std.testing checks: capture both sides, never just the expected value.
+((call_expression
+  function: (field_expression object: (_) @_testing member: (identifier) @_check)
+  arguments: (arguments . (_) @test.value .)) @test.constant
+  (#any-of? @_testing "std.testing" "testing")
+  (#eq? @_check "expect"))
+((call_expression
+  function: (field_expression object: (_) @_testing member: (identifier) @_check)
+  arguments: (arguments . (_) @test.value . (_) @test.value .)) @test.constant
+  (#any-of? @_testing "std.testing" "testing")
+  (#any-of? @_check "expectEqual" "expectEqualDeep" "expectEqualStrings"))
+
+((call_expression
+  function: (field_expression object: (_) @_testing member: (identifier) @_check)
+  arguments: (arguments . (_) (_) @test.value . (_) @test.value .)) @test.constant
+  (#any-of? @_testing "std.testing" "testing")
+  (#eq? @_check "expectEqualSlices"))
+
+((call_expression
+  function: (field_expression object: (_) @_testing member: (identifier) @_check)
+  arguments: (arguments . (_) @test.value . (_) @test.value . (_) @test.value .)) @test.constant
+  (#any-of? @_testing "std.testing" "testing")
+  (#any-of? @_check "expectApproxEqAbs" "expectApproxEqRel"))
+
+; A file's imports, for cyclic-import, each marked @import.statement: the module each names, the
+; name a top-level `const rules = @import("rules.zig")` binds the whole module to, and the name
+; `@import("words.zig").Words` takes from it, wherever it is written, since every @import is a
+; dependency of the file whether it runs at the top level or inside a function.
+(source_file
+  (variable_declaration
+    (identifier) @import.binding
+    "="
+    .
+    (builtin_function
+      (builtin_identifier) @_import
+      (#eq? @_import "@import")
+      (arguments
+        (string) @import.module))) @import.statement)
+
+(field_expression
+  object: (builtin_function
+    (builtin_identifier) @_import
+    (#eq? @_import "@import")
+    (arguments
+      (string) @import.module))
+  member: (identifier) @import.name) @import.statement
+
+(builtin_function
+  (builtin_identifier) @_import
+  (#eq? @_import "@import")
+  (arguments
+    (string) @import.module)) @import.statement
+
+; A member read through a name, `rules.first()`, so each import counts the names it supplies.
+(field_expression
+  object: (identifier) @import.via
+  member: (identifier) @import.used)
+
+; Data layout: a slice, array or list of pointers, so walking it follows a pointer per element.
+(slice_type
+  (pointer_type)) @finding.pointer-collection
+
+(array_type
+  (pointer_type)) @finding.pointer-collection
+
+(call_expression
+  (field_expression
+    (identifier) @_list .)
+  (arguments
+    .
+    (pointer_type))
+  (#any-of? @_list "ArrayList" "ArrayListUnmanaged" "SegmentedList")) @finding.pointer-collection
+
+; Data layout: a struct whose fields sit in the order they are written, each stored member, the
+; type that sizes it, members that take no room in it, and ones whose size can't be read.
+(struct_declaration
+  "extern") @layout.struct
+
+(container_field
+  type: (_) @layout.field) @layout.member
+
+; Runtime library contracts. The HTTP captures describe option literals; the shared checker
+; also requires the receiver to have the configured HTTP type before reporting.
+(function_declaration
+  (parameters
+    (parameter
+      name: (identifier)
+      type: (_) @parameter.type)))
+
+((integer) @integer.zero
+  (#any-of? @integer.zero "0" "0x0" "0o0" "0b0"))
+
+((builtin_function
+  (builtin_identifier) @_safety_builtin
+  (arguments . (boolean) @_safety_value .)) @finding.relaxed-check
+  (#eq? @_safety_builtin "@setRuntimeSafety")
+  (#eq? @_safety_value "false"))
+
+((call_expression
+  function: (field_expression object: (identifier) @_mock_type member: (identifier) @_mock_ctor)) @double.construct
+  (#any-of? @_mock_ctor "init" "create")
+  (#any-word? @_mock_type "Mock"))
+
+((function_declaration
+  "extern"
+  (string) @_browser_host
+  name: (identifier) @browser.opener)
+  (#eq? @_browser_host "\"browser\"")
+  (#eq? @browser.opener "windowOpen"))
+
+((call_expression
+  function: (field_expression member: (identifier) @_fetch)
+  arguments: (arguments
+    .
+    (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_location)
+          right: (anonymous_struct_initializer
+            (initializer_list
+              (assignment_expression
+                left: (field_expression member: (identifier) @_url)
+                right: (string) @http.endpoint)))))) @http.options))
+  (#eq? @_fetch "fetch")
+  (#eq? @_location "location")
+  (#eq? @_url "url"))
+
+((call_expression
+  function: (field_expression member: (identifier) @_respond)
+  arguments: (arguments
+    .
+    (_)
+    .
+    (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_headers)
+          right: (unary_expression operator: "&"
+            argument: (anonymous_struct_initializer
+              (initializer_list
+                (anonymous_struct_initializer
+                  (initializer_list
+                    (assignment_expression
+                      left: (field_expression member: (identifier) @_name)
+                      right: (string) @_mime_name)
+                    (assignment_expression
+                      left: (field_expression member: (identifier) @_value)
+                      right: (string) @_mime_value))))))))))) @http.html_response
+  (#any-of? @_respond "respond" "respondUnflushed")
+  (#eq? @_headers "extra_headers")
+  (#eq? @_name "name")
+  (#eq? @_value "value")
+  (#eq? @_mime_name "\"content-type\"")
+  (#any-prefix? @_mime_value "\"text/html\"" "\"text/html;"))
+
+((call_expression
+  arguments: (arguments
+    .
+    (string) @_log_format
+    .
+    (anonymous_struct_initializer
+      (initializer_list . (identifier) @log.message .)) @log.arguments
+    .))
+  (#eq? @_log_format "\"{s}\""))
+
+; Comparing reflected type names as text is not the same as comparing the types.
+((call_expression
+  function: (field_expression) @_type_name_eql
+  arguments: (arguments
+    .
+    (builtin_type) @_type_name_bytes
+    .
+    (builtin_function (builtin_identifier) @_left_type_name)
+    .
+    (builtin_function (builtin_identifier) @_right_type_name)
+    .)) @finding.class-name-comparison
+  (#eq? @_type_name_eql "std.mem.eql")
+  (#eq? @_type_name_bytes "u8")
+  (#eq? @_left_type_name "@typeName")
+  (#eq? @_right_type_name "@typeName"))
+
+; Proofs use only standalone assertions with a known failure path.
+((expression_statement
+  (call_expression function: (_) @_assert_target) @proof.assert)
+  (#eq? @_assert_target "std.debug.assert"))
+
+((if_statement
+  condition: (_) @guard.condition
+  .
+  body: [
+    (return_expression)
+    (block_expression
+      . (block (expression_statement (return_expression)) .) .)
+  ]
+  .) @guard.outer)
+
+((if_statement
+  body: [
+    (call_expression function: (field_expression) @_failure)
+    (builtin_function (builtin_identifier) @_failure)
+    (block_expression
+      . (block
+          . (expression_statement [
+              (call_expression function: (field_expression) @_failure)
+              (builtin_function (builtin_identifier) @_failure)
+            ]) .) .)
+  ]
+  .) @proof.panic @logic.failure
+  (#any-of? @_failure "std.debug.panic" "@panic" "@compileError"))
+
+[
+  (call_expression)
+  (builtin_function)
+  (field_expression)
+  (index_expression)
+  (dereference_expression)
+] @proof.unstable
+
+(error_union_type !error "!" ok: (_)) @logic.not
+(parenthesized_expression) @logic.group
+(binary_expression operator: "and") @logic.and
+(binary_expression operator: "or") @logic.or
+(binary_expression
+  left: _ @proof.operand
+  operator: ["==" "!="]
+  right: _ @proof.operand) @logic.relation
+
+; Zig container-level const and var are namespace declarations. Only pub var gives importers
+; write access to the binding, including a binding that is stored separately for each thread.
+(variable_declaration
+  "pub"
+  "var") @finding.public-static-field
+
+; A public constant can still expose writable slots. Capture the view's type, rather than a
+; nested pointee, so []*const T is writable while []const *const T is not.
+(variable_declaration
+  "pub" "const"
+  type: [
+    (slice_type) @array-exposure.view
+    (pointer_type (array_type)) @array-exposure.view
+    (nullable_type [
+      (slice_type) @array-exposure.view
+      (pointer_type (array_type)) @array-exposure.view
+    ])
+  ]) @finding.public-static-array
+
+((variable_declaration
+   "pub" "const"
+   (identifier)
+   .
+   "="
+   .
+   (builtin_function
+     (builtin_identifier) @_cast
+     (arguments . [
+       (slice_type) @array-exposure.view
+       (pointer_type (array_type)) @array-exposure.view
+       (nullable_type [
+         (slice_type) @array-exposure.view
+         (pointer_type (array_type)) @array-exposure.view
+       ])
+     ]))) @finding.public-static-array
+ (#eq? @_cast "@as"))
+
+[
+  (slice_type "const")
+  (pointer_type "const")
+] @array-exposure.readonly
+
+; With no type annotation, verify that the referent is a mutable array in this namespace.
+(variable_declaration
+  "pub" "const"
+  (identifier)
+  .
+  "="
+  .
+  [
+    (unary_expression operator: "&" argument: (identifier) @array-exposure.reference)
+    (index_expression object: (identifier) @array-exposure.reference index: (range_expression))
+  ]) @finding.public-static-array
+
+(variable_declaration
+  "var"
+  .
+  (identifier) @array-exposure.storage
+  type: (array_type))
+
+
+(variable_declaration
+  "var"
+  .
+  (identifier) @array-exposure.storage
+  .
+  "="
+  .
+  (struct_initializer (array_type)))
+
+; Zig requires a non-void result to be explicitly assigned to the discard target.
+((variable_declaration
+  (identifier) @_future_discard
+  "="
+  .
+  [
+    (call_expression function: (_) @statement.call) @call.discarded
+    (try_expression (call_expression function: (_) @statement.call) @call.discarded)
+  ])
+  (#eq? @_future_discard "_"))
+
+; An empty critical section takes and immediately releases the same lock with the same Io.
+; A deferred release qualifies only at the end of the block. The caller checks the receiver type.
+((block
+  (expression_statement [
+    (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized
+    (try_expression
+     (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized)
+  ])
+  .
+  (comment)*
+  .
+  (expression_statement (call_expression
+      function: (field_expression object: (identifier) @_release_receiver member: (identifier) @_lock_release)
+      arguments: (arguments . (identifier) @_release_io .))))
+  (#eq? @_lock_receiver @_release_receiver)
+  (#eq? @_lock_io @_release_io)
+  (#any-of? @_lock_take "lock" "lockUncancelable")
+  (#eq? @_lock_release "unlock"))
+
+((block
+  (expression_statement [
+    (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized
+    (try_expression
+     (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized)
+  ])
+  .
+  (comment)*
+  .
+  (defer_statement
+    (expression_statement (call_expression
+      function: (field_expression object: (identifier) @_release_receiver member: (identifier) @_lock_release)
+      arguments: (arguments . (identifier) @_release_io .))))
+  .)
+  (#eq? @_lock_receiver @_release_receiver)
+  (#eq? @_lock_io @_release_io)
+  (#any-of? @_lock_take "lock" "lockUncancelable")
+  (#eq? @_lock_release "unlock"))
+
+((block
+  (expression_statement [
+    (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized
+    (try_expression
+     (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized)
+  ])
+  .
+  (comment)*
+  .
+  (expression_statement (call_expression
+      function: (field_expression object: (identifier) @_release_receiver member: (identifier) @_lock_release)
+      arguments: (arguments . (identifier) @_release_io .))))
+  (#eq? @_lock_receiver @_release_receiver)
+  (#eq? @_lock_io @_release_io)
+  (#any-of? @_lock_take "lockShared" "lockSharedUncancelable")
+  (#eq? @_lock_release "unlockShared"))
+
+((block
+  (expression_statement [
+    (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized
+    (try_expression
+     (call_expression
+      function: (field_expression object: (identifier) @_lock_receiver member: (identifier) @_lock_take)
+      arguments: (arguments . (identifier) @_lock_io .)) @finding.empty-synchronized)
+  ])
+  .
+  (comment)*
+  .
+  (defer_statement
+    (expression_statement (call_expression
+      function: (field_expression object: (identifier) @_release_receiver member: (identifier) @_lock_release)
+      arguments: (arguments . (identifier) @_release_io .))))
+  .)
+  (#eq? @_lock_receiver @_release_receiver)
+  (#eq? @_lock_io @_release_io)
+  (#any-of? @_lock_take "lockShared" "lockSharedUncancelable")
+  (#eq? @_lock_release "unlockShared"))
+
+; A Zig byte seed written as a fixed broadcast, for example @splat(0).
+((builtin_function
+  (builtin_identifier) @_seed_bytes
+  (arguments . (integer) .)) @literal.fixed_bytes
+  (#eq? @_seed_bytes "@splat"))
+
+; An actual formatting substitution, not allocating a copy of a statement with no arguments.
+((call_expression
+  function: (_) @_sql_formatter
+  arguments: (arguments
+    . (_) . (_)
+    . (anonymous_struct_initializer (initializer_list (_) )))) @sql.format
+  (#any-of? @_sql_formatter "std.fmt.allocPrint" "std.fmt.allocPrintSentinel" "std.fmt.bufPrint" "std.fmt.bufPrintZ"))
+
+(variable_declaration
+  "const" . (identifier) @sql.binding
+  "=" . (_) @sql.initializer)
+
+; Only the command slot is parsed as shell source. Later argv entries to sh -c are data.
+
+((call_expression
+  function: (_) @_launcher
+  arguments: (arguments
+    (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_argv)
+          right: (unary_expression operator: "&"
+            argument: (anonymous_struct_initializer
+              (initializer_list
+                . (string) @_shell
+                . (string) @_switch
+                . (_) @finding.shell-command))))))))
+  (#any-of? @_launcher "std.process.run" "std.process.spawn" "std.process.spawnPath")
+  (#eq? @_argv "argv")
+  (#any-of? @_shell "\"sh\"" "\"/bin/sh\"" "\"/usr/bin/sh\"" "\"bash\"" "\"/bin/bash\"" "\"/usr/bin/bash\"" "\"zsh\"" "\"/bin/zsh\"" "\"dash\"" "\"ksh\"" "\"fish\"")
+  (#any-of? @_switch "\"-c\"" "\"-lc\"" "\"-ec\"" "\"-xc\"")
+  (#not-kind-eq? @finding.shell-command "string" "multiline_string"))
+
+((call_expression
+  function: (_) @_launcher
+  arguments: (arguments
+    (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_argv)
+          right: (unary_expression operator: "&"
+            argument: (anonymous_struct_initializer
+              (initializer_list
+                . (string) @_shell
+                . (string) @_switch
+                . (_) @finding.shell-command))))))))
+  (#any-of? @_launcher "std.process.run" "std.process.spawn" "std.process.spawnPath")
+  (#eq? @_argv "argv")
+  (#any-of? @_shell "\"cmd\"" "\"cmd.exe\"" "\"CMD\"" "\"CMD.EXE\"")
+  (#any-of? @_switch "\"/C\"" "\"/c\"" "\"/K\"" "\"/k\"")
+  (#not-kind-eq? @finding.shell-command "string" "multiline_string"))
+
+((call_expression
+  function: (_) @_launcher
+  arguments: (arguments
+    (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_argv)
+          right: (unary_expression operator: "&"
+            argument: (anonymous_struct_initializer
+              (initializer_list
+                . (string) @_shell
+                . (string) @_switch
+                . (_) @finding.shell-command))))))))
+  (#any-of? @_launcher "std.process.run" "std.process.spawn" "std.process.spawnPath")
+  (#eq? @_argv "argv")
+  (#any-of? @_shell "\"powershell\"" "\"powershell.exe\"" "\"pwsh\"" "\"pwsh.exe\"")
+  (#any-of? @_switch "\"-Command\"" "\"-command\"" "\"-c\"" "\"-EncodedCommand\"" "\"-encodedcommand\"")
+  (#not-kind-eq? @finding.shell-command "string" "multiline_string"))
+
+; The TLS client documents both unauthenticated certificate modes and a disabled host check.
+((call_expression
+  function: (_) @_tls_client
+  arguments: (arguments
+    . (_) . (_)
+    . (anonymous_struct_initializer
+      (initializer_list
+        (assignment_expression
+          left: (field_expression member: (identifier) @_verification)
+          right: (_) @finding.tls-verification-disabled)))))
+  (#eq? @_tls_client "std.crypto.tls.Client.init")
+  (#any-of? @_verification "host" "ca")
+  (#any-of? @finding.tls-verification-disabled ".no_verification" ".self_signed"))
+
+((anonymous_struct_initializer
+  (initializer_list
+    (assignment_expression
+      left: (field_expression member: (identifier) @_fetch_location)
+      right: (anonymous_struct_initializer
+        (initializer_list
+          (assignment_expression
+            left: (field_expression member: (identifier) @_fetch_target)
+            right: (_) @http.destination))))))
+  (#eq? @_fetch_location "location")
+  (#any-of? @_fetch_target "url" "uri"))
+
+; Capture each header separately so header names and values never cross-pair.
+((anonymous_struct_initializer
+  (initializer_list
+    (assignment_expression
+      left: (field_expression member: (identifier) @_header_list)
+      right: (unary_expression operator: "&"
+        argument: (anonymous_struct_initializer
+          (initializer_list
+             (anonymous_struct_initializer) @http.header_item))))))
+  (#any-of? @_header_list "extra_headers" "privileged_headers"))
+
+((assignment_expression
+  left: (field_expression member: (identifier) @_header_property)
+  right: (string) @http.header_name)
+  (#eq? @_header_property "name"))
+
+((assignment_expression
+  left: (field_expression member: (identifier) @_header_property)
+  right: (_) @http.header_value)
+  (#eq? @_header_property "value"))
+
+((anonymous_struct_initializer
+  (initializer_list
+    (assignment_expression
+      left: (field_expression member: (identifier) @_http_status)
+      right: (_) @_redirect_status))) @http.redirect_options
+  (#eq? @_http_status "status")
+  (#any-of? @_redirect_status ".moved_permanently" ".found" ".see_other" ".temporary_redirect" ".permanent_redirect"))
+
+; Zig passes callbacks as function names or pointers. Only a branch whose selector reads a
+; declared argument proves the callback is routing by what it was called with.
+((function_declaration
+  name: (identifier) @double.named
+  (parameters (parameter name: (identifier) @_double_input))
+  body: (block
+    [
+      (if_statement condition: [
+        (identifier) @_double_selector
+        (binary_expression left: (identifier) @_double_selector)
+        (binary_expression right: (identifier) @_double_selector)
+      ]) @double.branch
+      (expression_statement
+        (return_expression
+          [
+            (if_expression condition: [
+              (identifier) @_double_selector
+              (binary_expression left: (identifier) @_double_selector)
+              (binary_expression right: (identifier) @_double_selector)
+            ]) @double.branch
+            (switch_expression . (identifier) @_double_selector) @double.branch
+          ]))
+    ])) @double.behaviour
+  (#eq? @_double_input @_double_selector))
+
+(unary_expression operator: "&" argument: (identifier) @double.reference)
+
+; Inline Zig fields don't indirect. Tie a loop element back to a named aggregate and prove
+; that the first member read has a pointer type before diagnosing a chain.
+(for_statement
+  (payload . (identifier) @layout.loop_binding))
+
+(parameter
+  name: (identifier) @layout.sequence_parameter
+  type: [
+    (slice_type (identifier) @layout.element_type)
+    (array_type (identifier) @layout.element_type)
+  ])
+
+(variable_declaration
+  "const" . (identifier) @layout.sequence_local
+  type: [
+    (slice_type (identifier) @layout.element_type)
+    (array_type (identifier) @layout.element_type)
+  ])
+
+(variable_declaration
+  "const" . (identifier) @layout.named_aggregate
+  "=" . (struct_declaration) @layout.aggregate)
+
+(container_field
+  name: (identifier) @layout.pointer_field
+  type: (pointer_type))
+
+; No operation can change the bare binding between an assertion and its forced unwrap.
+
+((block
+  (expression_statement
+    (call_expression
+      function: (_) @_assert_optional
+      arguments: (arguments
+        . [
+          (binary_expression left: (identifier) @_optional operator: "!=" right: "null")
+          (binary_expression left: "null" operator: "!=" right: (identifier) @_optional)
+        ] .))) @finding.redundant-null-check
+  . (comment)* .
+  [
+    (variable_declaration
+      "=" . (null_coercion_expression . (identifier) @_unwrapped .) @_force_unwrap)
+    (expression_statement
+      (return_expression (null_coercion_expression . (identifier) @_unwrapped .) @_force_unwrap))
+  ])
+  (#eq? @_assert_optional "std.debug.assert")
+  (#eq? @_optional @_unwrapped)
+  (#any-suffix? @_force_unwrap ".?"))
+
+((block
+  [
+    (variable_declaration
+      "=" . (null_coercion_expression . (identifier) @_unwrapped .) @_force_unwrap)
+    (expression_statement
+      (return_expression (null_coercion_expression . (identifier) @_unwrapped .) @_force_unwrap))
+  ]
+  . (comment)* .
+  (expression_statement
+    (call_expression
+      function: (_) @_assert_optional
+      arguments: (arguments
+        . [
+          (binary_expression left: (identifier) @_optional operator: "!=" right: "null")
+          (binary_expression left: "null" operator: "!=" right: (identifier) @_optional)
+        ] .))) @finding.redundant-null-check)
+  (#eq? @_assert_optional "std.debug.assert")
+  (#eq? @_optional @_unwrapped)
+  (#any-suffix? @_force_unwrap ".?"))
+
+((block
+  (variable_declaration
+    (identifier) @_run
+    "="
+    (call_expression
+      function: (_) @_factory))
+  (variable_declaration
+    (field_expression
+      object: (identifier) @_use
+      member: (identifier) @_stdio)
+    "="
+    (_) @_mode) @finding.build-stdio-lock)
+  (#eq? @_run @_use)
+  (#any-of? @_factory "b.addRunArtifact" "b.addSystemCommand" "Run.create" "std.Build.Step.Run.create" "Build.Step.Run.create")
+  (#eq? @_stdio "stdio")
+  (#eq? @_mode ".inherit"))

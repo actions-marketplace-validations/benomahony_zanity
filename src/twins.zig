@@ -29,17 +29,24 @@ pub const Pairs = struct {
         return true;
     }
 
-    /// Writes up to `max_shown` pairs as `mine` + `joiner` + `theirs`, and counts the rest.
-    pub fn write(self: *const Pairs, text: *memory.Text, joiner: []const u8) error{LimitExceeded}!void {
+    /// Writes up to `max_shown` pairs and counts the rest. Returns false without writing if a
+    /// byte-oriented token would not be valid text.
+    pub fn write(self: *const Pairs, text: *memory.Text, joiner: []const u8) error{LimitExceeded}!bool {
         if (self.len == 0) assert.panic("writing no differing pairs; callers say the bodies are identical instead", .{});
         if (joiner.len == 0) assert.panic("writing differing pairs with nothing between the two sides; pass words such as \" becomes \"", .{});
         const shown = @min(self.len, max_shown);
-        for (self.items[0..shown], 0..) |pair, i| {
-            const separator = if (i == 0) "" else if (i + 1 == shown and self.len <= max_shown) " and " else ", ";
+        var excerpts: [max_shown][2]Code = undefined;
+        for (self.items[0..shown], excerpts[0..shown]) |pair, *excerpt| {
             const shared = Shared.of(pair[0], pair[1]);
-            _ = try text.format("{s}{f}{s}{f}", .{ separator, shared.code(pair[0]), joiner, shared.code(pair[1]) });
+            excerpt.* = .{ shared.code(pair[0]), shared.code(pair[1]) };
+            for (excerpt.*) |code| if (!std.unicode.utf8ValidateSlice(code.token)) return false;
+        }
+        for (excerpts[0..shown], 0..) |excerpt, i| {
+            const separator = if (i == 0) "" else if (i + 1 == shown and self.len <= max_shown) " and " else ", ";
+            _ = try text.format("{s}{f}{s}{f}", .{ separator, excerpt[0], joiner, excerpt[1] });
         }
         if (self.len > max_shown) _ = try text.format(" and {d} more", .{self.len - max_shown});
+        return true;
     }
 };
 
@@ -79,7 +86,7 @@ pub fn differenceFix(text: *memory.Text, mine: Body, theirs: Body, other_name: [
     if (pairs.len > max_pairs) assert.panic("{d} differing pairs in room for {d}; compare() reports unlike past max_pairs", .{ pairs.len, max_pairs });
     const start = text.used;
     _ = try text.format("It differs from '{s}' only in ", .{other_name});
-    try pairs.write(text, " where it has ");
+    if (!try pairs.write(text, " where it has ")) _ = try text.copy("the names or values used by the two functions");
     _ = try text.copy("; keep one, and pass what differs in as parameters.");
     return text.buffer[start..text.used];
 }
@@ -109,12 +116,22 @@ const Shared = struct {
     fn code(self: Shared, token: []const u8) Code {
         if (token.len == 0) assert.panic("showing an empty token; Tokens.next() never returns one", .{});
         if (token.len <= max_token) return .{ .token = token };
-        const from = self.prefix -| context;
-        const to = @min(token.len - (self.suffix -| context), from + max_token);
+        const from = codePointStart(token, self.prefix -| context);
+        const to = codePointStart(token, @min(token.len - (self.suffix -| context), from + max_token));
         if (to <= from) assert.panic("cut a {d}-byte token to bytes {d}..{d}; two differing tokens can't share all of the longer one, so check how Shared.of() counts the prefix and suffix", .{ token.len, from, to });
         return .{ .token = token[from..to], .cut_start = from > 0, .cut_end = to < token.len };
     }
 };
+
+/// A UTF-8 excerpt can cut only before a code point, never inside one.
+fn codePointStart(token: []const u8, offset: usize) usize {
+    if (offset > token.len) assert.panic("cutting a {d}-byte token at byte {d}; choose an offset inside the token or at its end", .{ token.len, offset });
+    if (offset == token.len) return offset;
+    var at = offset;
+    while (at > 0 and offset - at < 3 and token[at] & 0xc0 == 0x80) at -= 1;
+    if (at > offset or offset - at > 3) assert.panic("cutting a UTF-8 excerpt at offset {d} moved to {d}; keep the cut at or at most three bytes before the requested offset", .{ offset, at });
+    return at;
+}
 
 /// Part of a token as inline code, with `...` where it was cut, fenced with two backticks when it
 /// holds one.
@@ -186,4 +203,26 @@ test "twins that differ in a value name the pair to pass in" {
     const b: Body = .{ .bytes = "    return fetch(\"prs\", limit=20)\n", .line_comment = "#" };
     try std.testing.expectEqualStrings("It differs from 'prs' only in `\"issues\"` where it has `\"prs\"` and `10` where it has `20`; keep one, and pass what differs in as parameters.", (try differenceFix(&text, a, b, "prs")).?);
     try std.testing.expectEqualStrings("Its body is identical to that of 'prs'; delete one and call the other.", (try differenceFix(&text, a, a, "prs")).?);
+}
+
+test "long twin excerpts keep whole UTF-8 code points at both cuts" {
+    const a = "\"前前前前前前前前前甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲\"";
+    const b = "\"前前前前前前前前前乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙\"";
+    const shared = Shared.of(a, b);
+    const excerpt = shared.code(a);
+    try std.testing.expect(excerpt.cut_start and excerpt.cut_end);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(excerpt.token));
+    try std.testing.expect(std.mem.indexOf(u8, excerpt.token, "甲") != null);
+    try std.testing.expect(excerpt.token.len <= max_token);
+}
+
+test "twins still give useful advice when a token splits a multibyte identifier" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var text = try memory.Text.initText(arena_state.allocator(), 4096);
+    const a: Body = .{ .bytes = "return 变量;", .line_comment = "//" };
+    const b: Body = .{ .bytes = "return 文本;", .line_comment = "//" };
+    const fix = (try differenceFix(&text, a, b, "other")).?;
+    try std.testing.expectEqualStrings("It differs from 'other' only in the names or values used by the two functions; keep one, and pass what differs in as parameters.", fix);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fix));
 }

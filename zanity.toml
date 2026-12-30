@@ -13,57 +13,191 @@ exclude = [
   # them only when a test names them, and never --fix them.
   "tests/agent/",
   "tests/config/",
-  "tests/fix/",
+  "tests/fixtures/fix/",
   "tests/golden/",
+  "bench/parity/fixtures/",
   "tests/infer/calibration/",
   "tests/infer/project/",
 ]
 
 # `zanity check --infer` also asks a decision model what code structure can't settle, such
 # as whether an error message misleads. It sends only the source of the functions it asks
-# about, and caches every answer. By default it asks TypeSafe's Jev, which needs
-# TYPESAFE_API_KEY; any other System One server works, such as Kev on your own machine.
+# about, and caches every answer.
 [infer]
-# url = "http://127.0.0.1:8009"    # default: TYPESAFE_BASE_URL, then TypeSafe's API
-# model = "kev-latest"             # default: TYPESAFE_DEFAULT_MODEL, then jev-latest
-# api_key_env = "KEV_API_KEY"      # default: TYPESAFE_API_KEY; optional except for TypeSafe
-# Requests sent to the model at once, 1 to 64.
-concurrency = 8
+# Fastino's GLiDE-9B served locally by its own glide.server, so no code leaves the machine.
+url = "http://127.0.0.1:8010"
+model = "glide-9b"
+api_key_env = "GLIDE_API_KEY"   # glide.server needs no key unless GLIDE_API_KEY is set
 # How sure the model must be for a judgement to become a finding, above 0 and at most 1: 0.9
 # reports only what it is at least 90% sure of, and a lower value reports more.
 threshold = 0.8
+
+[semantic]
+near-synonym = 0.9        # mean cosine of a name cluster
+context-outlier = 0.10    # how much nearer the other context's centroid
+semantic-coupling = 0.90  # cosine between two bodies
+intent-mismatch = 0.10    # margin for the odd one out of name, doc and body
 
 # Rules that don't report in some files, one table per pattern (.gitignore syntax, relative
 # to this file). For example, end-to-end tests are meant to start processes and read files:
 # [paths."tests/e2e/"]
 # disable = ["process-in-test", "filesystem-in-test", "network-in-test"]
 
-# End-to-end tests: they run the built zanity and read the fixtures and catalogue in the repo,
-# which is what they test.
-[paths."src/golden_test.zig"]
-disable = ["filesystem-in-test", "process-in-test"]
 
-[paths."src/architecture_test.zig"]
-disable = ["filesystem-in-test"]
+# Architecture tests embed the checked source files at build time.
 
-[paths."src/catalogue_test.zig"]
-disable = ["filesystem-in-test"]
+# Catalogue and docs consistency tests embed their fixtures at build time.
 
-# The project's words for things. Names that use a banned word, or an alias of a word the
-# project settled on, are reported. Domains and contexts carry their own words; a context
-# applies after a domain, and a definition can share its name with one in another context.
-# [vocabulary]
-# forbidden = ["util", "manager"]
-#
-# [vocabulary.synonyms]
-# customer = ["client", "user"]
-#
-# [contexts.billing]
-# include = ["src/billing/**"]
-# forbidden = ["discount"]
-#
-# [contexts.billing.synonyms]
-# invoice = ["bill", "statement"]
+# The language parity tests read the golden fixtures and the untested list they verify.
+# The build embeds that coverage baseline so the unit test needs no path suppression.
+
+# zanity's own words, one meaning each across the whole repo, so a reader who meets one knows
+# what it means. With --semantic, term-meaning reports documented functions that use a described
+# word in another sense.
+[vocabulary]
+# Words that say a name has no more specific one yet.
+forbidden = ["util", "utils", "helper", "helpers", "misc", "stuff", "thing", "things"]
+
+[vocabulary.terms.finding]
+description = "Something a rule reports about the code: where it is, which rule found it, what is wrong and how to fix it."
+synonyms = ["issue", "violation"]
+type = "Finding"
+
+[vocabulary.terms.diagnostic]
+description = "A finding located within one document, by position, rule and message, before it is tied to a file. It is what the language server protocol means by a diagnostic."
+type = "Diagnostic"
+
+[vocabulary.terms.keep]
+description = "Save into zanity's own store, so a later run can read it back. Writing a file a person keeps, such as a baseline, is write."
+synonyms = ["save", "persist"]
+
+[vocabulary.terms.record]
+description = "Note something during a pass through the code, for a later step of the same run to read."
+synonyms = ["remember"]
+
+[vocabulary.terms.rule]
+description = "A named check zanity runs: what it reports, the advice it gives, how severe its findings are, and the tier it runs in."
+type = "Rule"
+
+[vocabulary.terms.unit]
+description = "A function, fixture, test, setting, file, project or cluster of functions, kept whole so check --infer can ask questions about it."
+type = "Unit"
+
+[vocabulary.terms.question]
+description = "A yes or no question check --infer asks a model about a unit, with the finding it makes and the fix it gives when the model says yes."
+
+[vocabulary.terms.answer]
+description = "How sure the model was that the answer to one question about one unit is yes, kept in the store so the same unit is never asked twice."
+type = "Answer"
+
+[vocabulary.terms.observation]
+description = "One score a judged rule gave one unit in one run, kept whether or not it reported, so the rule's precision can be measured against labels."
+type = "Observation"
+
+[vocabulary.terms.edit]
+description = "A change that fixes a finding: a span of bytes in its file and the text that replaces them, which check --fix applies and an editor offers as a code action."
+type = "Edit"
+
+[vocabulary.terms.fix]
+description = "What to do about a finding, in words, or the rule's general advice when it has none; the change that does it, when zanity can make it, is the finding's edit."
+
+[vocabulary.terms.capture]
+description = "A node a language's queries name, such as @call.argument, which rules read instead of the grammar's own node kinds, so no rule knows any one language."
+
+[vocabulary.terms.facts]
+description = "What the walk notes about each file for the rules that look across files: its definitions, functions, calls and units."
+type = "Facts"
+
+[vocabulary.terms.store]
+description = "zanity's SQLite database of answers, observations, embeddings and cached file analyses, kept between runs."
+type = "Store"
+
+[vocabulary.terms.baseline]
+description = "The findings a project has accepted, in a file it keeps, matched by message and line text so they survive lines moving; each finding is then new, existing or resolved."
+type = "Baseline"
+
+[vocabulary.terms.row]
+description = "One record a command publishes in --json and --plain: zclig's word for a command's output, such as InitRow for zanity init."
+
+[vocabulary.terms.severity]
+description = "How serious a finding is: error, warning or information."
+type = "Severity"
+
+[vocabulary.terms.tier]
+description = "When a rule runs: by default, or only with --production, which runs every rule, adding what safety-critical code needs and most code doesn't, such as two assertions in every function."
+type = "Tier"
+
+[vocabulary.terms.threshold]
+description = "The score at which a judged rule reports: how sure the model must be for a question, or how far apart embeddings must be for an embedding rule."
+
+[vocabulary.terms.embedding]
+description = "The vector an embeddings server returns for a name, docstring or body, which --semantic compares by cosine."
+type = "Embedding"
+
+[vocabulary.terms.insight]
+description = "One embedding rule's score for one name or function, with the message and fix it reports when the score reaches the threshold."
+type = "Insight"
+
+[vocabulary.terms.vocabulary]
+description = "The project's own words in zanity.toml: words no name may use, words other words replace, and what each described word means."
+
+[vocabulary.terms.term]
+description = "A word of the vocabulary with its own table in zanity.toml: what it means, and the aliases that it replaces."
+
+[vocabulary.terms.adapter]
+description = "One language zanity reads: its grammar, the queries that capture what the rules need, and its tables of names, from languages/manifest.zon."
+type = "Adapter"
+
+[vocabulary.terms.workspace]
+description = "Everything one run needs, allocated once at startup and reused for every file."
+type = "Workspace"
+
+[vocabulary.terms.worker]
+description = "One thread's buffers, cleared for each file it checks."
+type = "Worker"
+
+[vocabulary.terms.suppression]
+description = "A zanity: ignore comment, such as # zanity: ignore[long-function], which silences the rules it names on its line."
+type = "Suppression"
+
+# Words with two meanings in zanity today, left undescribed until one meaning wins: scope (a
+# domain or context table, and the reach of a variable), context (a bounded context, and the
+# construct being walked), analysis (a cached file analysis, and tree-sitter's analysis of query
+# patterns), query (a language's queries, and SQL) and run.
+
+# The parts of zanity with a boundary of their own. Each context's exports are the files the rest
+# of zanity may import from it, so context-leak reports anything that reaches past them.
+
+# The answer store. SQLite is its own business: other code reads a failure through
+# store_failure.failureReason(), so the store can change how it keeps things without breaking callers.
+[contexts.store]
+include = ["src/store*.zig", "src/sqlite.zig"]
+exports = ["src/store.zig", "src/store_vectors.zig", "src/store_runs.zig", "src/store_failure.zig"]
+
+# --infer: asking the decision model and describing its settings.
+[contexts.infer]
+include = ["src/infer*.zig"]
+exports = ["src/infer.zig", "src/infer_settings.zig", "src/infer_server.zig", "src/infer_report.zig"]
+
+# --semantic: embedding names, docstrings and bodies, and the rules that judge them.
+[contexts.semantic]
+include = ["src/semantic*.zig", "src/embed*.zig", "src/intent.zig", "src/term_meaning.zig"]
+exports = ["src/semantic.zig", "src/embed.zig", "src/semantic_judge.zig"]
+
+# The language server, which speaks the protocol's words, such as diagnostic.
+[contexts.lsp]
+include = ["src/lsp*.zig"]
+exports = ["src/lsp.zig", "src/lsp_serve.zig"]
+
+# The release workflow checks.
+[contexts.release]
+include = ["src/release*.zig"]
+exports = ["src/release_calls.zig", "src/release_text.zig"]
+
+# zanity.toml and the settings read from it.
+[contexts.config]
+include = ["src/config*.zig"]
+exports = ["src/config.zig", "src/config_file.zig"]
 
 [rules]
 # Which rules run. "all" is every rule, including those off by default; leave `select` out to
@@ -75,14 +209,14 @@ select = ["all"]
 disable = [
   # "parse-error",                     # warning, on by default. Fix the syntax error, or report the construct if the code is valid.
   # "forbidden-call",                  # warning, on by default. Call the code you need directly.
-  # "recursion",                       # warning, on by default. Rewrite it as a loop with a fixed bound.
-  # "unbounded-loop",                  # warning, on by default. Loop over a collection or cap the number of iterations.
+  # "recursion",                       # warning, on with --strict. Rewrite it as a loop with a fixed bound.
+  # "unbounded-loop",                  # warning, on with --strict. Loop over a collection or cap the number of iterations.
   # "eager-test",                      # warning, on by default. Split it into tests that each check one behaviour, named for that behaviour.
   # "long-test",                       # warning, on by default. Split it into tests that each check one behaviour, or move the setup into a helper.
   # "long-function",                   # warning, on by default. Move a self-contained step into its own function.
-  # "assertion-density",               # error, on by default. Assert conditions a bug could actually break: what it needs from its inputs and what it guarantees about its result.
-  # "assertion-message",               # warning, on by default. Add a message stating what must be true.
-  # "dynamic-allocation",              # error, on by default. Allocate what it needs up front in an init function and reuse it.
+  # "assertion-density",               # error, on with --strict. Assert conditions a bug could actually break: what it needs from its inputs and what it guarantees about its result.
+  # "assertion-message",               # warning, on with --strict. Add a message saying what must be true and why, so whoever fixes a failure can tell whether the code or the expectation is wrong.
+  # "dynamic-allocation",              # error, on with --strict. Allocate what it needs up front in an init function and reuse it.
   # "assertion-side-effect",           # error, on by default. Do the work before the assertion and assert on its result.
   # "long-parameter-list",             # warning, on by default. Group related parameters into a struct or split the function.
   # "dead-parameter",                  # warning, on by default. Remove it and stop passing it, or name it with a leading underscore where the signature is fixed by an interface or a callback.
@@ -90,7 +224,7 @@ disable = [
   # "message-chain",                   # warning, on by default. Ask the nearest object for what you need, so only it knows how to find it, or pass that value in.
   # "duplicated-expression",           # warning, on by default. Compute it once into a variable named for what it is, and use that.
   # "structural-twins",                # warning, on by default. Keep one, and make the other call it with what differs passed in.
-  # "dead-symbol",                     # warning, on by default. Delete it; if something reaches it by name at runtime, such as a framework or a config file, say so in a comment where it is defined and suppress this finding there.
+  # "dead-symbol",                     # warning, on by default. Delete it; if a framework or a config file reaches it by name at runtime, make that visible in code: register it with the framework's decorator or annotation, or refer to it from the code that loads it.
   # "single-impl-abstraction",         # information, on by default. Use the one implementation directly until a second one is needed.
   # "extractable-block",               # information, on by default. Move them into a function named for what they do, taking the inputs and returning the output.
   # "swallowed-error",                 # warning, on by default. Handle the error, log it with context, or let it propagate.
@@ -106,6 +240,8 @@ disable = [
   # "nondeterministic-test",           # warning, on by default. Inject a seeded generator or a fixed value.
   # "test-double",                     # warning, on by default. Use the real object, or a fake that behaves like it.
   # "call-verification",               # warning, on by default. Assert on the result, or the state the code leaves behind; check a call only where the call is the behaviour, such as a message sent to another system.
+  # "branching-double",                # warning, on by default. Give each operation the code makes its own fake that returns one answer, such as a port with one method per call, instead of one function that routes on its arguments.
+  # "storage-read-in-test",            # warning, on by default. Check the outcome through the code's own interface, such as the query or endpoint that reads it back; read storage directly only to test the storage layer itself.
   # "broad-expected-error",            # warning, on by default. Expect the specific error type, and match its message where the type is shared, such as pytest.raises(ValueError, match=...) or #[should_panic(expected = "...")].
   # "skipped-test",                    # warning, on by default. Fix the test and turn it back on, or delete it; to skip only where it can't run, put the skip under a condition (skipif, an if around t.Skip), or use xfail(strict=True).
   # "vague-test-name",                 # warning, on by default. Name the behaviour it expects, such as test_rejects_expired_token or it("returns 404 for an unknown id").
@@ -115,11 +251,11 @@ disable = [
   # "vocabulary-conflict",             # error, on by default. Make the vocabulary in zanity.toml agree with itself: one word per meaning, and none both banned and canonical.
   # "name-drift",                      # warning, on by default. Pick one spelling and use it everywhere.
   # "duplicate-name",                  # warning, on by default. Give each a name that says how it differs.
-  # "restated-type",                   # warning, off by default. Assert something about its value instead.
-  # "constant-assertion",              # error, off by default. Assert something that depends on the input.
-  # "redundant-null-check",            # warning, off by default. Remove this check.
-  # "conversion-assertion",            # information, off by default. Assert the property you need it to have.
-  # "guaranteed-length",               # information, off by default. Assert the length you actually require.
+  # "restated-type",                   # warning, on with --strict. Assert something about its value instead.
+  # "constant-assertion",              # error, on with --strict. Assert something that depends on the input.
+  # "redundant-null-check",            # warning, on with --strict. Remove this check.
+  # "conversion-assertion",            # information, on with --strict. Assert the property you need it to have.
+  # "guaranteed-length",               # information, on with --strict. Assert the length you actually require.
   # "empty-block",                     # warning, on by default. Fill in the body, delete the block, or leave a comment saying why nothing happens here.
   # "constant-condition",              # warning, on by default. Delete the branch that can't run, or test the value that actually varies.
   # "divide-by-zero",                  # error, on by default. Use the intended non-zero divisor, or validate a variable divisor before dividing.
@@ -130,16 +266,16 @@ disable = [
   # "empty-synchronized",              # warning, on by default. Move the shared-state operation inside the synchronized block, or remove the empty block.
   # "public-finalizer",                # warning, on by default. Remove the public modifier and provide an explicit close method for resources.
   # "direct-thread",                   # warning, on by default. Submit the task to a bounded, application-managed executor.
-  # "unsafe-jni",                      # warning, on by default. Replace it with a safe Java API, or isolate and audit the native boundary with explicit input validation.
-  # "public-static-field",             # warning, on by default. Make it private, expose behaviour instead of state, and make constants static final.
+  # "unsafe-jni",                      # warning, on by default. Replace it with a safe library API, or isolate and audit the native boundary with explicit input validation.
+  # "public-static-field",             # warning, on by default. Make it private and expose behaviour instead of state; make a constant unassignable, with final in Java or const or readonly in C#.
   # "public-static-array",             # warning, on by default. Keep the array private and return an immutable view or a defensive copy.
   # "missing-super-finalizer",         # warning, on by default. Remove finalization in favour of explicit resource ownership, or call super.finalize() in a finally block while legacy finalization remains.
   # "missing-super-clone",             # warning, on by default. Start with super.clone(), or replace Cloneable with an explicit copy constructor or factory.
   # "public-clone-method",             # warning, on by default. Make clone final, or replace Cloneable with an explicit copy constructor or factory.
   # "thread-run",                      # error, on by default. Call start(), or submit the task to an application-managed executor.
-  # "class-name-comparison",           # error, on by default. Compare the Class objects directly, or use instanceof when subclasses are valid.
-  # "equals-without-hashcode",         # error, on by default. Implement hashCode from the same fields as equals, and test the equality/hash contract together.
-  # "hashcode-without-equals",         # error, on by default. Implement equals from the same fields as hashCode, and test the equality/hash contract together.
+  # "class-name-comparison",           # error, on by default. Compare the types themselves, or test with instanceof or is when subclasses are valid.
+  # "equals-without-hashcode",         # error, on by default. Compute the hash code from the same fields as equality, and test the two together.
+  # "hashcode-without-equals",         # error, on by default. Define equality from the same fields as the hash code, and test the two together.
   # "struts-public-field",             # warning, on by default. Make the field private and expose it only through the validated bean accessor.
   # "suspicious-comment",              # warning, on by default. Resolve the defect or incomplete code the marker identifies, then remove the marker; track longer work in the issue system.
   # "prototype-mutation",              # warning, on by default. Use an own data property on an object with a fixed prototype; reject __proto__, constructor and prototype as externally supplied keys.
@@ -245,4 +381,5 @@ disable = [
   # "complex-function",                # warning, on by default. Split the function so each part makes fewer decisions, or replace a chain of branches with a table.
   # "wide-scope",                      # warning, on by default. Declare it inside that block, where it is used.
   # "long-file",                       # warning, on by default. Split the file by responsibility into modules of a few hundred lines.
+  # "oversized-file",                  # error, on by default. Split it into modules of a few hundred lines, or add it to exclude in zanity.toml if it is generated, vendored or copied.
 ]

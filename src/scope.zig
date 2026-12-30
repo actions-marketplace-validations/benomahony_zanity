@@ -1,10 +1,10 @@
 //! NASA rule 6: a local declared in a wider block than the one it is used in.
 const std = @import("std");
+const profile = @import("rule_profile.zig");
 const assert = @import("assert.zig");
 const ts = @import("ts.zig");
 const captures = @import("captures.zig");
 const check = @import("check.zig");
-const hazards = @import("hazards.zig");
 const File = check.File;
 const Edit = @import("facts.zig").Edit;
 
@@ -48,8 +48,8 @@ const Group = struct {
     len: usize = 0,
 
     fn declared(self: *const Group) []const ts.Node {
-        if (self.len > max_group) assert.panic("a declaration group holds {d} names in room for {d}; gather() must stop adding at max_group", .{ self.len, max_group });
-        if (self.len == 0) assert.panic("the declaration {f} declares no names; gather() must return null for a statement without names", .{self.statement.where()});
+        if (self.len > max_group) assert.panic("a declaration group holds {d} names in room for {d}; collect() must stop adding at max_group", .{ self.len, max_group });
+        if (self.len == 0) assert.panic("the declaration {f} declares no names; collect() must return null for a statement without names", .{self.statement.where()});
         return self.names[0..self.len];
     }
 
@@ -69,13 +69,16 @@ const Uses = struct { first: ?ts.Node = null, end: u32 = 0 };
 /// would, so the declaration can move into that block.
 pub fn checkWideScope(self: *File) !void {
     if (!self.checker.enabled.enabled("wide-scope")) return;
+    const started = profile.mark(true);
+    const before = if (profile.instrumented) self.s.diagnostics.len else 0;
+    defer profile.record(.wide_scope, started, if (profile.instrumented) self.s.diagnostics.len - before else 0);
     const ids = Ids.fromQuery(self.checker.compiled) orelse assert.panic("{s}: wide-scope is enabled but the query lacks its captures; the language test should have caught this", .{self.work.facts.path});
     if (ids.outer >= self.checker.compiled.captureCount()) assert.panic("{s}: @declaration.outer has id {d}, but the query has {d} captures; pass the checker's own compiled query", .{ self.work.facts.path, ids.outer, self.checker.compiled.captureCount() });
     var checked: usize = 0;
     for (self.index.triples) |t| {
         if (t.id != ids.outer) continue;
         checked += 1;
-        const group = try gather(self, ids, t.node) orelse continue;
+        const group = try collect(self, ids, t.node) orelse continue;
         try checkGroup(self, ids, &group);
     }
     if (checked > self.index.triples.len) assert.panic("{s}: checked {d} declarations among {d} captures; count one declaration per captured statement", .{ self.work.facts.path, checked, self.index.triples.len });
@@ -83,10 +86,10 @@ pub fn checkWideScope(self: *File) !void {
 
 /// The names `statement` declares itself, not those declared inside its initializer; null when
 /// there are none, too many, or the initializer can leave the block.
-fn gather(self: *File, ids: Ids, statement: ts.Node) !?Group {
+fn collect(self: *File, ids: Ids, statement: ts.Node) !?Group {
     const end = ts.ts_node_end_byte(statement);
     if (end <= ts.ts_node_start_byte(statement)) assert.panic("{s}: @declaration.outer matched the empty {f}; capture the declaration statement", .{ self.work.facts.path, statement.where() });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, ts.ts_node_start_byte(statement), hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, ts.ts_node_start_byte(statement), captures.startsBefore);
     var group: Group = .{ .statement = statement };
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
@@ -98,7 +101,7 @@ fn gather(self: *File, ids: Ids, statement: ts.Node) !?Group {
         group.names[group.len] = t.node;
         group.len += 1;
     }
-    if (group.len > max_group) assert.panic("{s}: gathered {d} names in room for {d}; gather() must stop adding at max_group", .{ self.work.facts.path, group.len, max_group });
+    if (group.len > max_group) assert.panic("{s}: collected {d} names in room for {d}; collect() must stop adding at max_group", .{ self.work.facts.path, group.len, max_group });
     if (group.len == 0) return null;
     return group;
 }
@@ -157,7 +160,8 @@ fn blockTop(self: *File, block: ts.Node) ?BlockTop {
 /// A line of the source: its first byte, and the newline that ends it.
 pub const Line = struct { start: u32, end: u32 };
 
-/// The line `node` is on, when it is on one line with nothing else on it but whitespace.
+/// The bounds of the line `node` is on, or null when `node` spans lines or shares its line with
+/// anything but whitespace, so the caller can move or delete that line whole.
 pub fn lineAlone(self: *File, node: ts.Node) ?Line {
     const start = ts.ts_node_start_byte(node);
     const end = ts.ts_node_end_byte(node);
@@ -166,7 +170,7 @@ pub fn lineAlone(self: *File, node: ts.Node) ?Line {
     const line_start = if (std.mem.lastIndexOfScalar(u8, self.source[0..start], '\n')) |newline| newline + 1 else 0;
     const line_end = std.mem.indexOfScalarPos(u8, self.source, end, '\n') orelse return null;
     if (std.mem.trim(u8, self.source[line_start..start], " \t").len != 0) return null;
-    if (std.mem.trim(u8, self.source[end..line_end], " \t\r").len != 0) return null;
+    if (std.mem.trim(u8, self.source[end..line_end], " \t\r;").len != 0) return null;
     if (line_end < end) assert.panic("{s}: the line of {f} ends at byte {d}, before the declaration does; lineAlone() must search for the newline from the declaration's end", .{ self.work.facts.path, node.where(), line_end });
     return .{ .start = @intCast(line_start), .end = @intCast(line_end) };
 }
@@ -178,11 +182,11 @@ fn pureInitializer(self: *File, ids: Ids, group: *const Group, target: ts.Node) 
     const end = ts.ts_node_end_byte(statement);
     const between = self.source[group.after()..ts.ts_node_start_byte(target)];
     if (between.len > self.source.len) assert.panic("{s}: {d} bytes lie between {f} and {f}, more than the file holds; the target block must start after the declaration ends, as checkGroup() asserts", .{ self.work.facts.path, between.len, statement.where(), target.where() });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, ts.ts_node_start_byte(statement), hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, ts.ts_node_start_byte(statement), captures.startsBefore);
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
         if (t.id == ids.effect) return false;
-        if (t.id != ids.reference or isDefinition(self, t.node)) continue;
+        if (t.id != ids.reference or capturedAsLocalDefinition(self, t.node)) continue;
         if (containsWord(between, t.node.text(self.source))) return false;
     }
     if (first > self.index.triples.len) assert.panic("{s}: the captures of {f} start at {d}, past the {d} recorded; take the start from lowerBound over the recorded captures", .{ self.work.facts.path, statement.where(), first, self.index.triples.len });
@@ -209,7 +213,7 @@ fn wideScopeMessage(self: *File, group: *const Group, line: u32) ![]const u8 {
 fn findUses(self: *File, ids: Ids, group: *const Group, home: ts.Node) !Uses {
     const end = ts.ts_node_end_byte(home);
     if (group.after() > end) assert.panic("{s}: the declaration {f} ends after its block {f}; pass the block that encloses the declaration, from enclosing()", .{ self.work.facts.path, group.statement.where(), home.where() });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, group.after(), hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, group.after(), captures.startsBefore);
     var uses: Uses = .{};
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
@@ -232,10 +236,10 @@ fn findUses(self: *File, ids: Ids, group: *const Group, home: ts.Node) !Uses {
 fn referencesGroup(self: *File, ids: Ids, group: *const Group, reference: ts.Node) !bool {
     const text = reference.text(self.source);
     if (text.len == 0) assert.panic("{s}: @local.reference matched the empty {f}; capture a named node as @local.reference in the language's locals.scm", .{ self.work.facts.path, reference.where() });
-    if (isDefinition(self, reference)) return false;
+    if (capturedAsLocalDefinition(self, reference)) return false;
     for (group.declared()) |name| {
         if (!std.mem.eql(u8, name.text(self.source), text)) continue;
-        return !try shadowed(self, ids, group.after(), reference);
+        return !try shadowed(self, ids.scope, group.after(), reference);
     }
     if (ts.ts_node_start_byte(reference) < group.after()) assert.panic("{s}: the reference {f} precedes the declaration it was checked against; findUses() must start after the declaration", .{ self.work.facts.path, reference.where() });
     return false;
@@ -251,10 +255,12 @@ fn mentionsGroup(self: *File, group: *const Group, string: ts.Node) bool {
     return false;
 }
 
-fn isDefinition(self: *File, node: ts.Node) bool {
+/// Whether `node` is captured as @local.definition, the place a local is declared, so moving a
+/// declaration doesn't count the declaration itself as a use of the name.
+fn capturedAsLocalDefinition(self: *File, node: ts.Node) bool {
     const names = self.checker.compiled.names;
     const found = self.index.of(node);
-    if (found.len == 0) assert.panic("{s}: {f} was captured but carries no captures; call isDefinition() only with a node from a recorded capture", .{ self.work.facts.path, node.where() });
+    if (found.len == 0) assert.panic("{s}: {f} was captured but carries no captures; call capturedAsLocalDefinition() only with a node from a recorded capture", .{ self.work.facts.path, node.where() });
     for (found) |t| {
         if (std.mem.eql(u8, names[t.id].family, "local.definition")) return true;
     }
@@ -262,25 +268,35 @@ fn isDefinition(self: *File, node: ts.Node) bool {
     return false;
 }
 
+/// Whether a definition of the same name as `reference`, made before it, holds it in its scope, so
+/// the name means that local and not a builtin, such as `local error = vim.health.error`.
+pub fn definedLocally(self: *File, reference: ts.Node) !bool {
+    const scope = self.checker.compiled.id("local.scope") orelse return false;
+    if (reference.text(self.source).len == 0) assert.panic("{s}: asked whether the empty {f} is defined locally; pass a name", .{ self.work.facts.path, reference.where() });
+    if (scope >= self.checker.compiled.captureCount()) assert.panic("{s}: @local.scope has id {d}, past the query's {d} captures; Compiled.id() returns ids within the query", .{ self.work.facts.path, scope, self.checker.compiled.captureCount() });
+    return shadowed(self, scope, 0, reference);
+}
+
 /// Whether a definition of the same name, made after `after`, holds `reference` in its scope.
-fn shadowed(self: *File, ids: Ids, after: u32, reference: ts.Node) !bool {
+fn shadowed(self: *File, scope_id: captures.Id, after: u32, reference: ts.Node) !bool {
     const text = reference.text(self.source);
     const at = ts.ts_node_start_byte(reference);
     if (at < after) assert.panic("{s}: the reference {f} comes before the declaration it might use ends at byte {d}; findUses() must start after the declaration", .{ self.work.facts.path, reference.where(), after });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, after, hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, after, captures.startsBefore);
     const names = self.checker.compiled.names;
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= at) break;
         if (!std.mem.eql(u8, names[t.id].family, "local.definition")) continue;
         if (!std.mem.eql(u8, t.node.text(self.source), text)) continue;
-        const scope = try enclosing(self, t.node, ids.scope) orelse continue;
+        const scope = try enclosing(self, t.node, scope_id) orelse continue;
         if (ts.ts_node_end_byte(scope) >= ts.ts_node_end_byte(reference)) return true;
     }
     if (first > self.index.triples.len) assert.panic("{s}: the captures after byte {d} start at {d}, past the {d} recorded; take the start from lowerBound over the recorded captures", .{ self.work.facts.path, after, first, self.index.triples.len });
     return false;
 }
 
-/// The innermost block strictly inside `home` that holds every use.
+/// The innermost block strictly inside `home` that holds every use, or null when only `home`
+/// holds them all, so the declaration already sits in the narrowest block it can.
 fn innermostBlock(self: *File, ids: Ids, uses: Uses, home: ts.Node) !?ts.Node {
     const first = uses.first orelse return null;
     const start = ts.ts_node_start_byte(first);

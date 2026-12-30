@@ -13,6 +13,61 @@
         name: (identifier) @function.parameter)
     ]))
 
+; Keep the incoming request's cancellation and deadline when forwarding its method and body.
+; https://pkg.go.dev/net/http#NewRequestWithContext
+((import_spec
+  !name
+  path: (interpreted_string_literal
+    (interpreted_string_literal_content) @_forward_import)) @forward.http-module
+  (#eq? @_forward_import "net/http"))
+
+((import_spec
+  !name
+  path: (interpreted_string_literal
+    (interpreted_string_literal_content) @_forward_import)) @forward.context-module
+  (#eq? @_forward_import "context"))
+
+((function_declaration
+  parameters: (parameter_list
+    (parameter_declaration
+      name: (identifier) @_incoming
+      type: (pointer_type
+        (qualified_type
+          package: (package_identifier) @_incoming_package
+          name: (type_identifier) @_incoming_type))))
+  body: (block
+    (statement_list .
+      (return_statement
+        (expression_list .
+          (call_expression
+            function: (selector_expression
+              operand: (identifier) @forward.http-qualifier
+              field: (field_identifier) @_new_request)
+            arguments: (argument_list .
+              (call_expression
+                function: (selector_expression
+                  operand: (identifier) @forward.context-qualifier
+                  field: (field_identifier) @_fresh_context)
+                arguments: (argument_list) @_empty_context) .
+              (selector_expression
+                operand: (identifier) @_method_receiver
+                field: (field_identifier) @_method) .
+              [(identifier) (interpreted_string_literal) (raw_string_literal)] .
+              (selector_expression
+                operand: (identifier) @_body_receiver
+                field: (field_identifier) @_body) .)) @finding.lost-request-context .)) .)))
+  (#eq? @forward.http-qualifier "http")
+  (#eq? @forward.context-qualifier "context")
+  (#eq? @_incoming_package "http")
+  (#eq? @_incoming_type "Request")
+  (#eq? @_incoming @_method_receiver)
+  (#eq? @_incoming @_body_receiver)
+  (#eq? @_new_request "NewRequestWithContext")
+  (#any-of? @_fresh_context "Background" "TODO")
+  (#empty? @_empty_context)
+  (#eq? @_method "Method")
+  (#eq? @_body "Body"))
+
 (method_declaration
   parameters: (parameter_list
     [
@@ -68,6 +123,11 @@
   arguments: (argument_list
     (_) @call.argument))
 
+; A function passed to a call, which runs it: a request handler when the call registers a route.
+(call_expression
+  arguments: (argument_list
+    (func_literal) @call.handler))
+
 (for_statement
   (range_clause) @loop.iterable)
 
@@ -116,6 +176,27 @@
     .)) @catch.swallowed
   (#eq? @_err "err"))
 
+; A function named as an error handler whose body is empty drops every error passed to it.
+([
+  (function_declaration
+    name: (identifier) @_handler
+    body: (block
+    .
+    "{"
+    .
+    "}"
+    .))
+  (method_declaration
+    name: (field_identifier) @_handler
+    body: (block
+    .
+    "{"
+    .
+    "}"
+    .))
+] @catch.swallowed
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
+
 (for_statement) @loop.outer
 
 [
@@ -142,6 +223,9 @@
   (float_literal)
   (imaginary_literal)
   (rune_literal)
+  (true)
+  (false)
+  (nil)
 ] @literal.constant
 
 ; CWE-1071: an empty body with not even a comment.
@@ -295,6 +379,20 @@
     operand: (identifier) @_package)) @test.check
   (#any-of? @_package "assert" "require"))
 
+; A check through Gomega, `Expect(x).To(Equal(y))` or `g.Expect(x).To(...)`: the matcher call
+; counts, so an `Expect` with no matcher checks nothing.
+((call_expression
+  function: (selector_expression
+    operand: (call_expression
+      function: [
+        (identifier) @_expect
+        (selector_expression
+          field: (field_identifier) @_expect)
+      ])
+    field: (field_identifier) @_check)) @test.check
+  (#any-of? @_expect "Expect" "Ω" "Eventually" "Consistently")
+  (#any-of? @_check "To" "ToNot" "NotTo" "Should" "ShouldNot"))
+
 ; A test turned off with no condition: a skip as the test body's own statement. A skip under an
 ; `if` says when the test can't run, so it is left alone.
 ((function_declaration
@@ -338,6 +436,61 @@
   (expression_list
     (_) @expression.returned))
 
+; A call whose results are unpacked into two names, as a span start's context and span are; not
+; a value and its error, as in `srv, err := pool.Start(ctx, cfg)`.
+((short_var_declaration
+  left: (expression_list . (_) . (_) @_second .)
+  right: (expression_list . (call_expression) @call.paired .))
+  (#not-any-suffix? @_second "err" "Err"))
+
+((assignment_statement
+  left: (expression_list . (_) . (_) @_second .)
+  right: (expression_list . (call_expression) @call.paired .))
+  (#not-any-suffix? @_second "err" "Err"))
+
+; The same with its first result thrown away, as in `_, span := tracer.Start(ctx, name)`.
+((short_var_declaration
+  left: (expression_list . (identifier) @_first . (_) .)
+  right: (expression_list . (call_expression) @call.context_discarded .))
+  (#eq? @_first "_"))
+
+((assignment_statement
+  left: (expression_list . (identifier) @_first . (_) .)
+  right: (expression_list . (call_expression) @call.context_discarded .))
+  (#eq? @_first "_"))
+
+; A call whose result something else ends, such as a span: the caller it is returned to, or the
+; struct it is stored on.
+[
+  (return_statement
+    (expression_list
+      (call_expression) @call.handed_off))
+  (assignment_statement
+    left: (expression_list
+      (selector_expression))
+    right: (expression_list
+      (call_expression) @call.handed_off))
+]
+
+; The name a call's last result is bound to, such as the span in `ctx, span := tracer.Start(ctx, name)`.
+[
+  (short_var_declaration
+    left: (expression_list
+      (identifier) @binding.name .)
+    right: (expression_list . (call_expression) @binding.value .))
+  (assignment_statement
+    left: (expression_list
+      (identifier) @binding.name .)
+    right: (expression_list . (call_expression) @binding.value .))
+]
+
+; A name stored on a struct, which then owns what it holds.
+(assignment_statement
+  left: (expression_list
+    (selector_expression))
+  right: (expression_list
+    (identifier) @binding.handed_off))
+
 ; Names the code refers to, for dead-symbol: every name other than where it is defined.
 [
   (identifier)
@@ -358,3 +511,46 @@
   operator: ["/" "%"]
   right: [(int_literal) (float_literal)] @_zero_divisor) @finding.divide-by-zero
   (#any-of? @_zero_divisor "0" "00" "0.0" "0." ".0" "0x0" "0o0" "0b0"))
+
+; CWE-1056: a parameter that takes any number of arguments.
+(variadic_parameter_declaration) @finding.variadic-parameter
+
+; CWE-1075: a goto.
+(goto_statement) @finding.goto-statement
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+
+((call_expression
+  function: (selector_expression operand: (identifier) @_assert field: (field_identifier) @_check)
+  arguments: (argument_list . (_) (_) @test.value)) @test.constant
+  (#any-of? @_assert "assert" "require")
+  (#any-of? @_check "True" "False" "Nil" "NotNil"))
+((call_expression
+  function: (selector_expression operand: (identifier) @_assert field: (field_identifier) @_check)
+  arguments: (argument_list . (_) (_) @test.value (_) @test.value)) @test.constant
+  (#any-of? @_assert "assert" "require")
+  (#any-of? @_check "Equal" "NotEqual" "EqualValues" "Greater" "Less"))
+
+; Data layout: a slice, array or map of pointers, so walking it follows a pointer per element.
+(slice_type
+  element: (pointer_type)) @finding.pointer-collection
+
+(array_type
+  element: (pointer_type)) @finding.pointer-collection
+
+(map_type
+  value: (pointer_type)) @finding.pointer-collection
+
+; Data layout: a struct whose fields sit in the order they are written, each stored member, the
+; type that sizes it, members that take no room in it, and ones whose size can't be read.
+(struct_type) @layout.struct
+
+(field_declaration
+  type: (_) @layout.field) @layout.member
+
+(field_declaration
+  name: (field_identifier)
+  name: (field_identifier)) @layout.unknown
+
+; A lone type declaration belongs to the type it declares, so its doc comment does too.
+(type_declaration) @unit.prefix

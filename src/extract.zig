@@ -7,7 +7,6 @@ const ts = @import("ts.zig");
 const captures = @import("captures.zig");
 const rules = @import("rules.zig");
 const check = @import("check.zig");
-const hazards = @import("hazards.zig");
 const facts_module = @import("facts.zig");
 const File = check.File;
 const Context = check.Context;
@@ -15,6 +14,8 @@ const header = check.header;
 
 /// Statements a body is searched in; a longer body is searched in its first this-many.
 const max_statements = 128;
+/// The most single-child wrappers, such as a block inside a body, unwrapped to reach the statements.
+const max_wrappers = 4;
 /// Distinct names a body is tracked with; names past it are not tracked.
 const max_names = 256;
 const Mask = u128;
@@ -45,7 +46,7 @@ const Body = struct {
     /// Which top-level statement holds byte `at`, if any.
     fn statementAt(self: *const Body, at: u32) ?usize {
         if (self.count == 0) assert.panic("finding the statement at byte {d} of a body with none; readBody() returns before searching an empty body", .{at});
-        if (self.count > max_statements) assert.panic("{d} statements in room for {d}; gather() must stop at max_statements", .{ self.count, max_statements });
+        if (self.count > max_statements) assert.panic("{d} statements in room for {d}; listStatements() must stop at max_statements", .{ self.count, max_statements });
         for (self.statements[0..self.count], 0..) |s, i| {
             if (at >= ts.ts_node_start_byte(s) and at < ts.ts_node_end_byte(s)) return i;
             if (at < ts.ts_node_start_byte(s)) return null;
@@ -54,14 +55,14 @@ const Body = struct {
     }
 };
 
-const Window = struct { start: usize, end: usize, inputs: [rules.max_parameters]*const Tracked = undefined, input_count: usize = 0, output: ?*const Tracked = null };
+const Window = struct { start: usize, end: usize, inputs: [rules.max_parameters]u16 = undefined, input_count: usize = 0, output: ?u16 = null };
 
 /// Reports, in a long function, the longest run of top-level statements that could move into a
 /// function of its own; when long-function reported the function, the run becomes its fix instead.
 pub fn checkExtractable(self: *File, ctx: Context, name: []const u8) !void {
     if (ctx.family != .function) assert.panic("{s}: looking for a block to extract from {f}, which is a {t}, not a function; call checkExtractable() only from closeFunction()", .{ self.work.facts.path, ctx.node.where(), ctx.family });
     if (name.len == 0) assert.panic("{s}: the function {f} has an empty name; capture its identifier as @function.name", .{ self.work.facts.path, ctx.node.where() });
-    if (ctx.is_test or ctx.inner == null or self.codeLinesIn(ctx.span) < rules.min_extract_lines) return;
+    if (ctx.is_test or ctx.inner == null or self.countCodeLines(ctx.span) < rules.min_extract_lines) return;
     const long = if (self.s.diagnostics.last()) |d| std.mem.eql(u8, d.rule, "long-function") and d.line == ts.ts_node_start_point(ctx.name.?).row else false;
     if (!long and !self.checker.enabled.enabled("extractable-block")) return;
     var body: Body = .{};
@@ -87,9 +88,9 @@ fn windowMessage(self: *File, body: *const Body, window: Window, name: []const u
     _ = try text.format("Lines {d}-{d} of '{s}' need only ", .{ first, last, name });
     if (window.input_count == 0) _ = try text.copy("what they set themselves");
     for (window.inputs[0..window.input_count], 0..) |input, i| {
-        _ = try text.format("{s}'{s}'", .{ if (i == 0) "" else if (i + 1 == window.input_count) " and " else ", ", input.text });
+        _ = try text.format("{s}'{s}'", .{ if (i == 0) "" else if (i + 1 == window.input_count) " and " else ", ", body.names[input].text });
     }
-    if (window.output) |output| _ = try text.format(" and give back only '{s}'", .{output.text}) else _ = try text.copy(" and set nothing read after them");
+    if (window.output) |output| _ = try text.format(" and give back only '{s}'", .{body.names[output].text}) else _ = try text.copy(" and set nothing read after them");
     _ = try text.copy(", so they can move into a function of their own.");
     if (last < first) assert.panic("{s}: the block of '{s}' ends on line {d}, before it starts on {d}", .{ self.work.facts.path, name, last, first });
     return text.buffer[start..text.used];
@@ -142,7 +143,7 @@ pub fn capturesIn(self: *File, node: ts.Node, id: captures.Id) u32 {
     const start = ts.ts_node_start_byte(node);
     const end = ts.ts_node_end_byte(node);
     if (end > self.source.len) assert.panic("{s}: {f} ends past the {d}-byte file; pass a node from this file", .{ self.work.facts.path, node.where(), self.source.len });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, captures.startsBefore);
     var count: u32 = 0;
     for (self.index.triples[first..]) |t| {
         if (t.key.start >= end) break;
@@ -159,7 +160,7 @@ fn readBody(self: *File, ctx: Context, body: *Body) bool {
     if (body.count < 2 * rules.min_extract_statements) return false;
     const start = ts.ts_node_start_byte(body.statements[0]);
     const end = ts.ts_node_end_byte(body.statements[body.count - 1]);
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, hazards.startsBefore);
+    const first = std.sort.lowerBound(captures.Triple, self.index.triples, start, captures.startsBefore);
     body.ids = FlowIds.forQuery(self.checker.compiled);
     const ids = body.ids;
     if (first > self.index.triples.len) assert.panic("{s}: the body's captures start at {d}, past the {d} recorded; lowerBound searches within them", .{ self.work.facts.path, first, self.index.triples.len });
@@ -227,7 +228,7 @@ pub fn topStatements(self: *File, ctx: Context, out: []ts.Node) usize {
         container = parent;
     };
     if (ts.ts_node_end_byte(container) > ts.ts_node_end_byte(ctx.span)) assert.panic("{s}: the body {f} ends after its construct {f}; @inner must be inside @outer", .{ self.work.facts.path, container.where(), ctx.span.where() });
-    for (0..4) |_| {
+    for (0..max_wrappers) |_| {
         if (ts.ts_node_named_child_count(container) != 1) break;
         container = ts.ts_node_named_child(container, 0);
     }
@@ -257,14 +258,8 @@ fn escapes(self: *File, exit: ts.Node, statement: ts.Node, loop: ?captures.Id) b
     if (ts.ts_node_end_byte(exit) > ts.ts_node_end_byte(statement)) assert.panic("{s}: the exit {f} ends after its statement {f}; statementAt() must place it inside", .{ self.work.facts.path, exit.where(), statement.where() });
     if (std.mem.startsWith(u8, exit.text(self.source), "return")) return true;
     const from = ts.ts_node_start_byte(statement);
-    const at = ts.ts_node_start_byte(exit);
-    if (at < from) assert.panic("{s}: the exit {f} starts before its statement {f}; statementAt() must place it inside", .{ self.work.facts.path, exit.where(), statement.where() });
-    const first = std.sort.lowerBound(captures.Triple, self.index.triples, from, hazards.startsBefore);
-    for (self.index.triples[first..]) |t| {
-        if (t.key.start > at) break;
-        if (t.id == loop and ts.ts_node_end_byte(t.node) >= ts.ts_node_end_byte(exit)) return false;
-    }
-    return true;
+    if (ts.ts_node_start_byte(exit) < from) assert.panic("{s}: the exit {f} starts before its statement {f}; statementAt() must place it inside", .{ self.work.facts.path, exit.where(), statement.where() });
+    return !self.index.enclosedFrom(from, exit, loop);
 }
 
 /// The longest run of statements leaving at least `rules.min_extract_statements` behind, with no exit, at most one name read after
@@ -291,16 +286,16 @@ fn fits(body: *const Body, start: usize, end: usize) ?Window {
     const before: Mask = (@as(Mask, 1) << @intCast(start)) - 1;
     const after = ~(before | inside);
     var window: Window = .{ .start = start, .end = end };
-    for (body.names[0..body.name_count]) |*n| {
+    for (body.names[0..body.name_count], 0..) |*n, index| {
         if (!n.parameter and n.assigned & inside != 0 and firstOf(n.read & after) < firstOf(n.declared & after)) {
             if (window.output != null) return null;
-            window.output = n;
+            window.output = @intCast(index);
         }
         const used = (n.read | n.touched) & inside;
         if (used == 0 or firstOf(n.declared & inside) <= firstOf(used)) continue;
         if (!n.parameter and (n.assigned | n.touched) & before == 0) continue;
         if (window.input_count == window.inputs.len) return null;
-        window.inputs[window.input_count] = n;
+        window.inputs[window.input_count] = @intCast(index);
         window.input_count += 1;
     }
     return window;

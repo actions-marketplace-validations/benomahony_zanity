@@ -63,6 +63,17 @@
     "}"
     .)) @catch.swallowed
 
+; A function named as an error handler whose body is empty drops every error passed to it.
+((method_declaration
+  name: (identifier) @_handler
+  body: (block
+    .
+    "{"
+    .
+    "}"
+    .)) @catch.swallowed
+  (#any-word? @_handler "except" "exception" "catch" "rescue" "error" "err"))
+
 ((method_declaration
   (modifiers
     [
@@ -572,3 +583,247 @@
 ((field_declaration
   (modifiers
     "private" @unless.struts-public-field)))
+
+; A yes/no check of `equals`, which fails with "expected: <true> but was: <false>" and hides both
+; sides.
+((method_invocation
+  name: (identifier) @_check
+  arguments: (argument_list
+    .
+    (method_invocation
+      object: (_) @opaque.left
+      name: (identifier) @opaque.key
+      arguments: (argument_list
+        .
+        (_) @opaque.right
+        .)))) @finding.opaque-check
+  (#eq? @_check "assertTrue")
+  (#eq? @opaque.key "equals"))
+
+((method_invocation
+  name: (identifier) @_check
+  arguments: (argument_list
+    .
+    (method_invocation
+      object: (_) @opaque.left
+      name: (identifier) @opaque.key
+      arguments: (argument_list
+        .
+        (_) @opaque.right
+        .)))) @finding.opaque-check @opaque.negated
+  (#eq? @_check "assertFalse")
+  (#eq? @opaque.key "equals"))
+
+; CWE-1056: a parameter that takes any number of arguments.
+(spread_parameter) @finding.variadic-parameter
+
+; EXT-VERIFY-004: an annotation that turns a compiler or analyser check off.
+((annotation
+  name: [
+    (identifier) @_lint_off
+    (scoped_identifier
+      name: (identifier) @_lint_off)
+  ]) @finding.relaxed-check
+  (#any-of? @_lint_off "SuppressWarnings" "SuppressFBWarnings" "SuppressLint"))
+
+; Types evident in code, so a call can tell apart overloads taking as many parameters as it passes
+; arguments: each parameter's and local's declared type, `var`'s from a construction, and the type
+; a literal, construction or cast passed as an argument plainly has. An array construction's type
+; field holds only its element type, so it says nothing.
+(formal_parameter
+  type: (_) @type.declared
+  name: (identifier) @type.name)
+
+((local_variable_declaration
+  type: (_) @type.declared
+  declarator: (variable_declarator
+    name: (identifier) @type.name))
+  (#not-eq? @type.declared "var"))
+
+((local_variable_declaration
+  type: (type_identifier) @_var
+  declarator: (variable_declarator
+    name: (identifier) @type.name
+    value: (object_creation_expression
+      type: (_) @type.declared)))
+  (#eq? @_var "var"))
+
+(argument_list
+  [
+    (object_creation_expression
+      type: (_) @type.of)
+    (cast_expression
+      type: (_) @type.of)
+  ])
+
+(argument_list
+  (string_literal) @type.text)
+
+(argument_list
+  (character_literal) @type.letter)
+
+((argument_list
+  (decimal_integer_literal) @type.whole)
+  (#not-any-suffix? @type.whole "l" "L"))
+
+((argument_list
+  (decimal_floating_point_literal) @type.fraction)
+  (#not-any-suffix? @type.fraction "f" "F"))
+
+(argument_list
+  [
+    (true)
+    (false)
+  ] @type.truth)
+
+; Methods whose parameters something else decides, for dead-parameter: an interface's default
+; methods, public methods of a class, record or enum that extends or implements a type, which can
+; implement an interface method without @Override, and methods of an anonymous class.
+(interface_declaration
+  body: (interface_body
+    (method_declaration) @method.override))
+
+(class_declaration
+  [
+    (superclass)
+    (super_interfaces)
+  ]
+  body: (class_body
+    (method_declaration
+      (modifiers
+        "public")) @method.override))
+
+(record_declaration
+  (super_interfaces)
+  body: (class_body
+    (method_declaration
+      (modifiers
+        "public")) @method.override))
+
+(enum_declaration
+  (super_interfaces)
+  body: (enum_body
+    (enum_body_declarations
+      (method_declaration
+        (modifiers
+          "public")) @method.override)))
+
+(object_creation_expression
+  (class_body
+    (method_declaration) @method.override))
+
+; A method passed by reference, `Calculator::cost`: the functional interface it is passed as fixes
+; its parameters, so dead-parameter leaves it alone even when the reference is in another file.
+(method_reference
+  (identifier) @reference.passed .)
+
+; Values checked by common test frameworks, for deterministic test-quality checks.
+; Capture every argument: JUnit 4 puts the message first, JUnit 5 puts it last.
+((method_invocation
+  name: (identifier) @_check
+  arguments: (argument_list . (_) @test.value .)) @test.constant
+  (#any-of? @_check "assertTrue" "assertFalse" "assertNull" "assertNotNull"))
+((method_invocation
+  name: (identifier) @_check
+  arguments: (argument_list . (_) @test.value . (_) @test.value .)) @test.constant
+  (#any-of? @_check "assertEquals" "assertNotEquals" "assertSame" "assertNotSame" "assertTrue" "assertFalse" "assertNull" "assertNotNull"))
+((method_invocation
+  name: (identifier) @_check
+  arguments: (argument_list . (_) @test.value . (_) @test.value . (_) @test.value .)) @test.constant
+  (#any-of? @_check "assertEquals" "assertNotEquals" "assertSame" "assertNotSame"))
+
+; A file's imports, for cyclic-import, each marked @import.statement: the class an import names,
+; found under a source root as `com/acme/billing/Ledger.java`, and what it takes from it, which is
+; the class itself, or the member or `*` a static import takes. `import com.acme.billing.*` names a
+; package, not a file, so it makes no edge.
+((import_declaration
+    (scoped_identifier
+      name: (identifier) @import.name) @import.module
+    .) @import.statement
+  (#not-any-prefix? @import.statement "import static"))
+
+((import_declaration
+    (scoped_identifier
+      scope: (_) @import.module
+      name: (identifier) @import.name)
+    .) @import.statement
+  (#any-prefix? @import.statement "import static"))
+
+((import_declaration
+    (scoped_identifier) @import.module
+    (asterisk) @import.name) @import.statement
+  (#any-prefix? @import.statement "import static"))
+
+; Data layout: a collection or array of boxed primitives, so each element is its own object on the
+; heap rather than a value in one block.
+(generic_type
+  (type_identifier) @_collection
+  (type_arguments
+    (type_identifier) @_boxed)
+  (#any-of? @_collection "List" "ArrayList" "LinkedList" "Set" "HashSet" "TreeSet" "Collection" "Queue" "Deque" "ArrayDeque" "Stack" "Vector")
+  (#any-of? @_boxed "Integer" "Long" "Double" "Float" "Short" "Byte" "Character" "Boolean")) @finding.pointer-collection
+
+(array_type
+  (type_identifier) @_boxed
+  (#any-of? @_boxed "Integer" "Long" "Double" "Float" "Short" "Byte" "Character" "Boolean")) @finding.pointer-collection
+
+; A method a web framework calls for a route, as Spring's @GetMapping registers it.
+((method_declaration
+  (modifiers
+    [
+      (marker_annotation
+        name: (identifier) @_route)
+      (annotation
+        name: (identifier) @_route)
+    ])) @route.handler
+  (#any-of? @_route "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping"))
+
+; A method OpenTelemetry's @WithSpan traces, starting a span for each call.
+((method_declaration
+  (modifiers
+    [
+      (marker_annotation
+        name: (identifier) @_span)
+      (annotation
+        name: (identifier) @_span)
+    ])) @span.start
+  (#eq? @_span "WithSpan"))
+
+; A function passed to a call, which runs it: a request handler when the call registers a route.
+(method_invocation
+  arguments: (argument_list
+    (lambda_expression) @call.handler))
+
+; A call whose result something else ends, such as a span: the caller it is returned to, or the
+; object it is stored on.
+[
+  (return_statement
+    (method_invocation) @call.handed_off)
+  (assignment_expression
+    left: (field_access)
+    right: (method_invocation) @call.handed_off)
+]
+
+; The name a call's result is bound to, such as the span a start returns.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (method_invocation) @binding.value)
+
+; A name stored on an object, which then owns what it holds.
+(assignment_expression
+  left: (field_access)
+  right: (identifier) @binding.handed_off)
+
+; `new PBEKeySpec(password, salt, n, bits)` calls a constructor, so the type is the call's name.
+(object_creation_expression
+  type: [
+    (type_identifier) @call.name
+    (generic_type
+      (type_identifier) @call.name)
+    (scoped_type_identifier
+      (type_identifier) @call.name .)
+  ]) @call.outer
+
+(object_creation_expression
+  arguments: (argument_list
+    (_) @call.argument))
